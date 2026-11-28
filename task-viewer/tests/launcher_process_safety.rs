@@ -805,6 +805,7 @@ release_lock
 /// The commands the launcher's start path calls, by name. A curated `PATH`
 /// built from these names leaves `lsof` and `ss` out, so `has_port_tool` is
 /// false and `is_listening` falls back to reading the port's answer.
+#[cfg(unix)]
 const START_PATH_COMMANDS: [&str; 18] = [
     "bash", "basename", "cat", "chmod", "dirname", "env", "head", "kill", "mkdir", "mv", "ps",
     "python3", "rm", "sed", "sh", "sleep", "touch", "uname",
@@ -851,9 +852,18 @@ fn a_held_port_refuses_the_start_and_leaves_the_listener() {
         .port();
     let root = Root::new("launcher_held_port", port);
 
+    // Probe the same command search the launcher will use: its default
+    // `PATH_FALLBACK` adds /usr/local/bin and /opt/homebrew/bin on top of the
+    // inherited PATH, so a port tool living only there must not make this
+    // case skip while the launcher would actually take the PID branch.
+    let probe_path = format!(
+        "{}:/usr/local/bin:/opt/homebrew/bin",
+        std::env::var("PATH").unwrap_or_default()
+    );
     let probe = Command::new("sh")
         .arg("-c")
         .arg("command -v lsof || command -v ss")
+        .env("PATH", probe_path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
