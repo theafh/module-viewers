@@ -549,7 +549,7 @@ build_binary() {
         notify "task-viewer" "Build failed: cargo not found. Run 'make build' in the project."
         return 1
     fi
-    echo "Building task-viewer..."
+    echo "Building task-viewer…"
     notify "task-viewer" "Building task-viewer…"
     if ! cargo build --release --locked -p task-viewer >"$BUILD_LOG" 2>&1; then
         echo "Build failed. Check $BUILD_LOG"
