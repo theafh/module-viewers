@@ -8,9 +8,9 @@
 //! and no-op `cargo`, `open`, `xdg-open`, `osascript`, and `notify-send` in
 //! `<temp home>/.cargo/bin`, which the launcher's PATH reaches first. `HOME` and
 //! `XDG_STATE_HOME` sit inside the same temp dir, so the PID, log, stamp, and
-//! lock files stay out of live directories, and the copy's `PORT` line names a
-//! candidate port from a bounded list; a candidate another process holds is
-//! retried on the next one, so no test reserves a port it never binds.
+//! lock files stay out of live directories, and in each test that starts a
+//! server the copy's `PORT` line names a candidate port from a bounded list; a
+//! candidate another process holds is retried on the next one.
 //!
 //! `task-viewer` declares no library target, so this test carries its own
 //! per-test temp-dir helper on the `task-viewer_<name>_<pid>_<nanos>_<n>`
