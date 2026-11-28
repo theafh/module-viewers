@@ -2,8 +2,8 @@
 description: "Stop reserving a process-test port by binding and releasing it, and retry start on the next candidate when the port is taken."
 scope: task-viewer
 created: 2026-11-26T13:14:16Z
-updated: 2026-11-28T19:53:05Z
-status: implemented
+updated: 2026-11-28T20:03:04Z
+status: finished
 reported-by: "Andreas Hoffmann"
 implemented-by: "Andreas Hoffmann"
 design-extended: false
@@ -25,7 +25,7 @@ Each launcher copy carries one `PORT=7880` line, which `Root::from_dir` rewrites
 
 The launcher tests that never start a server keep `free_loopback_port`: the reused-PID, symlinked-alias, and lock-renamed-away cases probe a port they never bind. The port-conflict task deliberately holds a port so `start` refuses.
 
-That bullet is already the landed product of four finished tasks: [the port-conflict task](archive/task-viewer_launcher-port-conflict-test.md) and [the guardrail claims task](archive/task-viewer_guardrail-status-and-radar-claims.md) wrote its port-conflict sentences, [the moved-checkout task](archive/task-viewer_launcher-moved-checkout-ownership.md) wrote the port-holder branch this retry keys on, and [the foreign-PID stop task](archive/task-viewer_launcher-foreign-pid-stop-test.md) verified one of its sentences and added none. All four sit at `status: finished` in `tasks/archive/`, so no live sibling pass is open to merge with: this task rewrites the bullet itself, extending that landed text in place.
+That bullet is already the landed product of four finished tasks: [the port-conflict task](task-viewer_launcher-port-conflict-test.md) and [the guardrail claims task](task-viewer_guardrail-status-and-radar-claims.md) wrote its port-conflict sentences, [the moved-checkout task](task-viewer_launcher-moved-checkout-ownership.md) wrote the port-holder branch this retry keys on, and [the foreign-PID stop task](task-viewer_launcher-foreign-pid-stop-test.md) verified one of its sentences and added none. All four sit at `status: finished` in `tasks/archive/`, so no live sibling pass is open to merge with: this task rewrites the bullet itself, extending that landed text in place.
 
 ## Approach
 
