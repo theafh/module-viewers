@@ -36,6 +36,7 @@ const SERVER_WINDOW: Duration = Duration::from_secs(15);
 const RECLAIM_WINDOW: Duration = Duration::from_secs(20);
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static NEXT_PORT: AtomicU64 = AtomicU64::new(0);
 
 fn unique_temp_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -55,6 +56,17 @@ fn unique_temp_dir(name: &str) -> PathBuf {
 fn free_loopback_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
     listener.local_addr().expect("listener addr").port()
+}
+
+/// Candidate listen ports for one attempt. The test never binds a listener to
+/// reserve one: a candidate is handed to the launcher copy, and a taken one is
+/// retried on the next. The range starts away from the documented 7880 and
+/// steps past each other per attempt, so two tests in this binary do not begin
+/// from the same port.
+fn candidate_ports() -> impl Iterator<Item = u16> {
+    let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    let base = 20_000 + (u64::from(std::process::id()) % 16_000) + 16 * (slot % 1_000);
+    (0..16).map(move |step| ((base + step) % 16_000 + 20_000) as u16)
 }
 
 /// The launcher lives beside the crate, at the workspace root.
@@ -276,6 +288,75 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// What one attempt at starting a server produced.
+enum Attempt<T> {
+    /// The attempt got a server: the test owns it now.
+    Started(T),
+    /// The candidate port was taken: retry on the next one, naming this
+    /// attempt's launcher output for the exhaustion failure.
+    Retry(String),
+}
+
+/// Read the two retryable port-taken signals from one attempt: the launcher's
+/// port-held refusal, in either its PID-bearing or its PID-less form, or the
+/// server's own bind failure in the log the launcher writes at
+/// `<state dir>/task-viewer.log`. Returns the diagnostic to name on exhaustion,
+/// or `None` when the attempt failed for a reason a retry cannot fix.
+fn port_taken(root: &Root, outputs: &[&Output]) -> Option<String> {
+    let mut text = String::new();
+    for output in outputs {
+        text.push_str(&stdout(output));
+        text.push_str(&stderr(output));
+    }
+    let log = fs::read_to_string(root.state_dir().join("task-viewer.log")).unwrap_or_default();
+    if text.contains("is held by another process")
+        || (log.contains("could not listen on") && log.contains("in use"))
+    {
+        Some(format!("{text}{log}"))
+    } else {
+        None
+    }
+}
+
+/// Run one attempt per candidate port, staging a fresh `Root` for each and
+/// returning the winning root with whatever the attempt produced. A launcher
+/// port-held refusal or the server's own bind failure retries the next
+/// candidate; every other outcome is the attempt's own to assert. The bounded
+/// list ends with the last launcher output, and a panic inside `attempt`
+/// propagates, so the panic-after-start test still unwinds through `Root`'s
+/// `Drop`.
+fn start_with_retry<T>(
+    candidates: impl Iterator<Item = u16>,
+    mut make_root: impl FnMut(u16) -> Root,
+    mut attempt: impl FnMut(&Root) -> Attempt<T>,
+) -> (Root, T) {
+    let mut last = String::new();
+    for port in candidates {
+        let root = make_root(port);
+        match attempt(&root) {
+            Attempt::Started(value) => return (root, value),
+            Attempt::Retry(diagnostic) => last = diagnostic,
+        }
+    }
+    panic!("every candidate port was taken; the last launcher output was:\n{last}");
+}
+
+/// The panic message a `catch_unwind` payload carried.
+fn panic_message(outcome: std::thread::Result<()>) -> String {
+    match outcome {
+        Ok(()) => panic!("the helper did not fail with every candidate taken"),
+        Err(payload) => {
+            if let Some(message) = payload.downcast_ref::<String>() {
+                message.clone()
+            } else if let Some(message) = payload.downcast_ref::<&str>() {
+                (*message).to_string()
+            } else {
+                String::from("the helper panicked without a message")
+            }
+        }
+    }
+}
+
 /// One `GET /` carrying the bare loopback `Host`, which is the form the server's
 /// allowlist accepts: it is built from the compile-time 7880, so the
 /// `Host: 127.0.0.1:<port>` a browser sends on the port this test binds is
@@ -424,16 +505,24 @@ fn stop_and_assert(root: &Root, pid: u32) {
 /// removes that file and leaves no live process.
 #[test]
 fn concurrent_starts_serialize_on_one_lock() {
-    let port = free_loopback_port();
-    let root = Root::new("launcher_race", port);
-
-    // Both invocations start together against one launcher copy: the lock
-    // serializes them, so the second sees the first's server and reports it.
-    let first = root.spawn("start");
-    let second = root.spawn("start");
-    let first = wait_output(first, COMMAND_WINDOW);
-    let second = wait_output(second, COMMAND_WINDOW);
-    wait_for_server(port, SERVER_WINDOW);
+    let (root, (first, second)) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new("launcher_race", port),
+        |root| {
+            // Both invocations start together against one launcher copy: the
+            // lock serializes them, so the second sees the first's server and
+            // reports it.
+            let first = root.spawn("start");
+            let second = root.spawn("start");
+            let first = wait_output(first, COMMAND_WINDOW);
+            let second = wait_output(second, COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&first, &second]) {
+                return Attempt::Retry(diagnostic);
+            }
+            wait_for_server(root.port, SERVER_WINDOW);
+            Attempt::Started((first, second))
+        },
+    );
     let pid = assert_one_start_won(&first, &second, &root);
     stop_and_assert(&root, pid);
 }
@@ -444,17 +533,25 @@ fn concurrent_starts_serialize_on_one_lock() {
 /// the launcher waits out its grace and reclaims without a `cmd` file.
 #[test]
 fn a_stale_lock_without_a_command_line_is_reclaimed_once() {
-    let port = free_loopback_port();
-    let root = Root::new("launcher_stale_lock_no_cmd", port);
-    fs::create_dir_all(root.lock_dir()).expect("stage the stale lock");
-    fs::write(root.lock_dir().join("pid"), format!("{}\n", dead_pid()))
-        .expect("record a dead holder");
+    let (root, (first, second)) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new("launcher_stale_lock_no_cmd", port),
+        |root| {
+            fs::create_dir_all(root.lock_dir()).expect("stage the stale lock");
+            fs::write(root.lock_dir().join("pid"), format!("{}\n", dead_pid()))
+                .expect("record a dead holder");
 
-    let first = root.spawn("start");
-    let second = root.spawn("start");
-    let first = wait_output(first, COMMAND_WINDOW);
-    let second = wait_output(second, COMMAND_WINDOW);
-    wait_for_server(port, SERVER_WINDOW);
+            let first = root.spawn("start");
+            let second = root.spawn("start");
+            let first = wait_output(first, COMMAND_WINDOW);
+            let second = wait_output(second, COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&first, &second]) {
+                return Attempt::Retry(diagnostic);
+            }
+            wait_for_server(root.port, SERVER_WINDOW);
+            Attempt::Started((first, second))
+        },
+    );
 
     let pid = assert_one_start_won(&first, &second, &root);
     assert!(
@@ -473,24 +570,32 @@ fn a_stale_lock_without_a_command_line_is_reclaimed_once() {
 /// reads as a real holder, so the case stalls to the reclaim window and fails.
 #[test]
 fn a_stale_lock_with_a_launcher_command_line_is_reclaimed_once() {
-    let port = free_loopback_port();
-    let root = Root::new("launcher_stale_lock", port);
-    fs::create_dir_all(root.lock_dir()).expect("stage the stale lock");
-    fs::write(root.lock_dir().join("pid"), format!("{}\n", dead_pid()))
-        .expect("record a dead holder");
-    // The dead holder's line names this launcher, so only the liveness check
-    // separates it from a real holder that must be waited for.
-    fs::write(
-        root.lock_dir().join("cmd"),
-        format!("bash {} start\n", root.launcher.display()),
-    )
-    .expect("record a launcher-shaped command line");
+    let (root, (first, second)) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new("launcher_stale_lock", port),
+        |root| {
+            fs::create_dir_all(root.lock_dir()).expect("stage the stale lock");
+            fs::write(root.lock_dir().join("pid"), format!("{}\n", dead_pid()))
+                .expect("record a dead holder");
+            // The dead holder's line names this launcher, so only the liveness
+            // check separates it from a real holder that must be waited for.
+            fs::write(
+                root.lock_dir().join("cmd"),
+                format!("bash {} start\n", root.launcher.display()),
+            )
+            .expect("record a launcher-shaped command line");
 
-    let first = root.spawn("start");
-    let second = root.spawn("start");
-    let first = wait_output(first, COMMAND_WINDOW);
-    let second = wait_output(second, COMMAND_WINDOW);
-    wait_for_server(port, SERVER_WINDOW);
+            let first = root.spawn("start");
+            let second = root.spawn("start");
+            let first = wait_output(first, COMMAND_WINDOW);
+            let second = wait_output(second, COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&first, &second]) {
+                return Attempt::Retry(diagnostic);
+            }
+            wait_for_server(root.port, SERVER_WINDOW);
+            Attempt::Started((first, second))
+        },
+    );
 
     let pid = assert_one_start_won(&first, &second, &root);
     stop_and_assert(&root, pid);
@@ -905,49 +1010,57 @@ fn a_held_port_refuses_the_start_and_leaves_the_listener() {
 #[cfg(unix)]
 #[test]
 fn a_free_port_starts_through_the_no_tool_fallback() {
-    let port = free_loopback_port();
-    let root = Root::new("launcher_no_port_tool", port);
-    let bin = stage_no_port_tool_path(&root.dir);
-    let fallback = root.dir.join("no-port-tool-fallback");
-    fs::create_dir_all(&fallback).expect("empty fallback dir");
+    let (root, ()) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new("launcher_no_port_tool", port),
+        |root| {
+            let bin = stage_no_port_tool_path(&root.dir);
+            let fallback = root.dir.join("no-port-tool-fallback");
+            fs::create_dir_all(&fallback).expect("empty fallback dir");
 
-    let probe = root
-        .staged_env("bash")
-        .arg("-c")
-        .arg("command -v lsof || command -v ss")
-        .env("PATH", &bin)
-        .env("TASK_VIEWER_PATH_FALLBACK", &fallback)
-        .output()
-        .expect("run the port-tool probe");
-    assert!(
-        !probe.status.success(),
-        "the staged environment must name no port tool: {}",
-        stdout(&probe),
-    );
+            let probe = root
+                .staged_env("bash")
+                .arg("-c")
+                .arg("command -v lsof || command -v ss")
+                .env("PATH", &bin)
+                .env("TASK_VIEWER_PATH_FALLBACK", &fallback)
+                .output()
+                .expect("run the port-tool probe");
+            assert!(
+                !probe.status.success(),
+                "the staged environment must name no port tool: {}",
+                stdout(&probe),
+            );
 
-    let start = wait_output(
-        root.command()
-            .arg("start")
-            .env("PATH", &bin)
-            .env("TASK_VIEWER_PATH_FALLBACK", &fallback)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the launcher copy"),
-        COMMAND_WINDOW,
+            let start = wait_output(
+                root.command()
+                    .arg("start")
+                    .env("PATH", &bin)
+                    .env("TASK_VIEWER_PATH_FALLBACK", &fallback)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn the launcher copy"),
+                COMMAND_WINDOW,
+            );
+            if let Some(diagnostic) = port_taken(root, &[&start]) {
+                return Attempt::Retry(diagnostic);
+            }
+            assert!(
+                start.status.success(),
+                "start failed: {}\n{}",
+                stdout(&start),
+                stderr(&start),
+            );
+            assert!(
+                stdout(&start).contains("task-viewer started (PID: "),
+                "the start must report the server it launched: {}",
+                stdout(&start),
+            );
+            wait_for_server(root.port, SERVER_WINDOW);
+            Attempt::Started(())
+        },
     );
-    assert!(
-        start.status.success(),
-        "start failed: {}\n{}",
-        stdout(&start),
-        stderr(&start),
-    );
-    assert!(
-        stdout(&start).contains("task-viewer started (PID: "),
-        "the start must report the server it launched: {}",
-        stdout(&start),
-    );
-    wait_for_server(port, SERVER_WINDOW);
     let pid = root.read_pid().expect("the started server's PID file");
     stop_and_assert(&root, pid);
 }
@@ -956,30 +1069,37 @@ fn a_free_port_starts_through_the_no_tool_fallback() {
 /// launcher's server binds.
 #[test]
 fn inherited_task_viewer_port_does_not_move_the_bind() {
-    let port = free_loopback_port();
     let inherited = free_loopback_port();
-    let root = Root::new("launcher_port", port);
-
-    let start = wait_output(
-        root.command()
-            .arg("start")
-            .env("TASK_VIEWER_PORT", inherited.to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the launcher copy"),
-        COMMAND_WINDOW,
-    );
-    assert!(
-        start.status.success(),
-        "start failed: {}\n{}",
-        stdout(&start),
-        stderr(&start),
-    );
-    wait_for_server(port, SERVER_WINDOW);
-    assert!(
-        !answers(inherited),
-        "the inherited TASK_VIEWER_PORT must not receive the server",
+    let (root, ()) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new("launcher_port", port),
+        |root| {
+            let start = wait_output(
+                root.command()
+                    .arg("start")
+                    .env("TASK_VIEWER_PORT", inherited.to_string())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn the launcher copy"),
+                COMMAND_WINDOW,
+            );
+            if let Some(diagnostic) = port_taken(root, &[&start]) {
+                return Attempt::Retry(diagnostic);
+            }
+            assert!(
+                start.status.success(),
+                "start failed: {}\n{}",
+                stdout(&start),
+                stderr(&start),
+            );
+            wait_for_server(root.port, SERVER_WINDOW);
+            assert!(
+                !answers(inherited),
+                "the inherited TASK_VIEWER_PORT must not receive the server",
+            );
+            Attempt::Started(())
+        },
     );
 
     let pid = root.read_pid().expect("the started server's PID file");
@@ -991,19 +1111,26 @@ fn inherited_task_viewer_port_does_not_move_the_bind() {
 /// down and leaves no listener on the port.
 #[test]
 fn a_checkout_path_with_a_space_recognizes_its_server() {
-    let port = free_loopback_port();
-    let root = Root::new_under_a_space("launcher_space_path", port);
-
-    let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
-    assert!(
-        start.status.success(),
-        "start failed: {}\n{}",
-        stdout(&start),
-        stderr(&start),
+    let (root, pid) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new_under_a_space("launcher_space_path", port),
+        |root| {
+            let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&start]) {
+                return Attempt::Retry(diagnostic);
+            }
+            assert!(
+                start.status.success(),
+                "start failed: {}\n{}",
+                stdout(&start),
+                stderr(&start),
+            );
+            wait_for_server(root.port, SERVER_WINDOW);
+            let pid = root.read_pid().expect("the started server's PID file");
+            assert!(process_alive(pid), "the started server must be alive");
+            Attempt::Started(pid)
+        },
     );
-    wait_for_server(port, SERVER_WINDOW);
-    let pid = root.read_pid().expect("the started server's PID file");
-    assert!(process_alive(pid), "the started server must be alive");
 
     let status = wait_output(root.spawn("status"), COMMAND_WINDOW);
     assert_eq!(
@@ -1027,25 +1154,41 @@ fn a_checkout_path_with_a_space_recognizes_its_server() {
 /// answering and no directory is left behind.
 #[test]
 fn a_panic_after_start_leaves_no_listener_and_no_temp_dir() {
-    let port = free_loopback_port();
     let root_dir = unique_temp_dir("launcher_panic");
     let watched = root_dir.clone();
     let pid = Arc::new(AtomicU64::new(0));
     let recorded = Arc::clone(&pid);
+    let port = Arc::new(AtomicU64::new(0));
+    let recorded_port = Arc::clone(&port);
+    let watched_for_root = watched.clone();
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let root = Root::from_dir(watched.clone(), watched, port);
-        let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
-        assert!(
-            start.status.success(),
-            "start failed: {}\n{}",
-            stdout(&start),
-            stderr(&start),
+        let (_root, ()) = start_with_retry(
+            candidate_ports(),
+            |port| {
+                // A retry reuses the caller-owned dir, so clear what the last
+                // attempt's `Root` wrote before re-staging it.
+                let _ = fs::remove_dir_all(&watched_for_root);
+                Root::from_dir(watched_for_root.clone(), watched_for_root.clone(), port)
+            },
+            |root| -> Attempt<()> {
+                let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+                if let Some(diagnostic) = port_taken(root, &[&start]) {
+                    return Attempt::Retry(diagnostic);
+                }
+                assert!(
+                    start.status.success(),
+                    "start failed: {}\n{}",
+                    stdout(&start),
+                    stderr(&start),
+                );
+                wait_for_server(root.port, SERVER_WINDOW);
+                recorded_port.store(u64::from(root.port), Ordering::SeqCst);
+                let server = root.read_pid().expect("the started server's PID file");
+                recorded.store(u64::from(server), Ordering::SeqCst);
+                panic!("a deliberate panic must still clean up");
+            },
         );
-        wait_for_server(port, SERVER_WINDOW);
-        let server = root.read_pid().expect("the started server's PID file");
-        recorded.store(u64::from(server), Ordering::SeqCst);
-        panic!("a deliberate panic must still clean up");
     }));
 
     assert!(outcome.is_err(), "the deliberate panic unwinds");
@@ -1059,8 +1202,187 @@ fn a_panic_after_start_leaves_no_listener_and_no_temp_dir() {
         !process_alive(u32::try_from(server).expect("the recorded PID fits u32")),
         "the started server is gone after the panic",
     );
+    let port = u16::try_from(port.load(Ordering::SeqCst)).expect("the recorded port fits u16");
     assert!(
         root_status(port).is_none(),
         "no listener answers on the copy's port after the panic",
+    );
+}
+
+/// Covers: a candidate the launcher reports as held is skipped, and the helper
+/// starts on a later candidate whose port differs from the held one.
+#[test]
+fn a_held_candidate_retries_the_next_candidate() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the held candidate");
+    let held = listener
+        .local_addr()
+        .expect("the held listener's address")
+        .port();
+    let candidates = std::iter::once(held).chain(candidate_ports().filter(|port| *port != held));
+
+    let (root, ()) = start_with_retry(
+        candidates,
+        |port| Root::new("launcher_retry_held", port),
+        |root| {
+            let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&start]) {
+                return Attempt::Retry(diagnostic);
+            }
+            assert!(
+                start.status.success(),
+                "start failed: {}\n{}",
+                stdout(&start),
+                stderr(&start),
+            );
+            wait_for_server(root.port, SERVER_WINDOW);
+            Attempt::Started(())
+        },
+    );
+
+    assert_ne!(
+        root.port, held,
+        "the helper must not start on the held candidate",
+    );
+    let pid = root.read_pid().expect("the started server's PID file");
+    stop_and_assert(&root, pid);
+    drop(listener);
+}
+
+/// Covers: an attempt whose stub launcher exits non-zero with no port-held
+/// refusal and whose log carries `could not listen on` plus `in use` is
+/// retried on the next candidate, independently of the launcher's refusal
+/// message.
+#[cfg(unix)]
+#[test]
+fn a_stub_launcher_log_retries_the_next_candidate() {
+    let attempts = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&attempts);
+
+    let (root, ()) = start_with_retry(
+        candidate_ports(),
+        |port| Root::new("launcher_retry_log", port),
+        |root| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                // A real start either prints the refusal or truncates the log,
+                // so only a stub can carry the bind-failure log alone.
+                let state = root.state_dir();
+                let log = state.join("task-viewer.log");
+                let body = format!(
+                    "#!/bin/bash\nmkdir -p \"{}\"\nprintf '%s\\n' 'task-viewer could not listen on http://127.0.0.1:{}: Address already in use (os error 98)' > \"{}\"\nexit 1\n",
+                    state.display(),
+                    root.port,
+                    log.display(),
+                );
+                write_executable(&root.launcher, &body);
+                let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+                assert!(
+                    !start.status.success(),
+                    "the stub launcher must exit non-zero",
+                );
+                let diagnostic =
+                    port_taken(root, &[&start]).expect("the stub's bind-failure log is retryable");
+                return Attempt::Retry(diagnostic);
+            }
+            let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&start]) {
+                return Attempt::Retry(diagnostic);
+            }
+            assert!(
+                start.status.success(),
+                "start failed: {}\n{}",
+                stdout(&start),
+                stderr(&start),
+            );
+            wait_for_server(root.port, SERVER_WINDOW);
+            Attempt::Started(())
+        },
+    );
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the helper must retry the log-only attempt exactly once",
+    );
+    let pid = root.read_pid().expect("the started server's PID file");
+    stop_and_assert(&root, pid);
+}
+
+/// Covers: with every candidate taken, the helper stops at the bounded list
+/// and its failure names the last launcher output.
+#[test]
+fn every_candidate_taken_stops_with_the_last_launcher_output() {
+    let listeners: Vec<TcpListener> = (0..4)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind a held candidate"))
+        .collect();
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().expect("listener address").port())
+        .collect();
+
+    let outcome = std::panic::catch_unwind(|| {
+        start_with_retry(
+            ports.iter().copied(),
+            |port| Root::new("launcher_retry_exhausted", port),
+            |root| {
+                let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+                let diagnostic = port_taken(root, &[&start]).unwrap_or_else(|| {
+                    panic!("candidate {} was not taken: {}", root.port, stdout(&start),)
+                });
+                Attempt::<()>::Retry(diagnostic)
+            },
+        );
+    });
+
+    let message = panic_message(outcome);
+    assert!(
+        message.contains(&format!("Port {} is held", ports[3])),
+        "the bounded failure must name the last launcher output: {message}",
+    );
+    assert!(
+        !message.contains(&format!("Port {} is held", ports[0])),
+        "the bounded failure must not name an earlier output: {message}",
+    );
+    drop(listeners);
+}
+
+/// Covers: a staged failing build fails the attempt on the first try, with
+/// exactly one start attempt and no second launcher.
+#[cfg(unix)]
+#[test]
+fn a_failing_build_fails_on_the_first_attempt() {
+    let root_dir = unique_temp_dir("launcher_build_failure");
+    let watched = root_dir.clone();
+    let watched_for_root = watched.clone();
+    let attempts = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&attempts);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let make_root = move |port| {
+            let _ = fs::remove_dir_all(&watched_for_root);
+            let root = Root::from_dir(watched_for_root.clone(), watched_for_root.clone(), port);
+            write_executable(&root.home.join(".cargo/bin/cargo"), "#!/bin/bash\nexit 1\n");
+            root
+        };
+        start_with_retry(candidate_ports(), make_root, |root| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+            if let Some(diagnostic) = port_taken(root, &[&start]) {
+                return Attempt::Retry(diagnostic);
+            }
+            assert!(
+                start.status.success(),
+                "start failed: {}\n{}",
+                stdout(&start),
+                stderr(&start),
+            );
+            Attempt::Started(())
+        });
+    }));
+
+    assert!(outcome.is_err(), "a failing build must fail the attempt");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a build failure must not retry",
     );
 }
