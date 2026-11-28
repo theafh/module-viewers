@@ -221,8 +221,9 @@ struct TaskRow {
 const INSERT_CHUNK_ROWS: usize = 500;
 
 /// The absent paths one `DELETE ... IN (...)` statement carries. One bind per
-/// path plus the repository id keeps a chunk well under SQLite's 999-variable
-/// default limit, so a large removal still deletes in a handful of statements.
+/// path plus the repository id keeps a chunk well under SQLite's
+/// 32,766-variable limit, so a large removal still deletes in a handful of
+/// statements.
 const DELETE_CHUNK_PATHS: usize = 500;
 
 /// Turn the configured `TASK_VIEWER_DB` value into a database path. An unset
