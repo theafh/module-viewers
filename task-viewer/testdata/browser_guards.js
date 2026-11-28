@@ -392,22 +392,23 @@
     as_of: "2026-01-12",
     project: "3",
     counts: { shipped_events: 3, created_events: 5, deferred: 1 },
+    days: ["2026-01-05", "2026-01-12"],
     weekly: [
       { week: "2026-01-05", shipped: 1, created: 2, deferred: 1 },
       { week: "2026-01-12", shipped: 2, created: 3, deferred: 0 }
     ],
     cumulative: [
-      { date: "2026-01-05", cumulative: 1, shipped: 1, trend: 1 },
-      { date: "2026-01-12", cumulative: 2, shipped: 1, trend: 1.5 }
+      [0, 1, 1, 1],
+      [1, 1, 2, 1.5]
     ],
     shipped_calendar: [{ date: "2026-01-05", count: 1 }],
     created_calendar: [{ date: "2026-01-05", count: 2 }],
     calendar_peak_shipped: 1,
     calendar_peak_created: 2,
-    live_backlog: [{ date: "2026-01-05", live: 1 }],
-    mean_age: [{ date: "2026-01-05", avg_age: 2, n: 1 }],
-    cycle: [{ date: "2026-01-05", avg_cycle: 3, trend: 3, n: 1 }],
-    staleness: [{ date: "2026-01-05", over_30: 1, over_90: 0, over_180: 0 }],
+    live_backlog: [[0, 1]],
+    mean_age: [[0, 2, 1]],
+    cycle: [[0, 3, 3, 1]],
+    staleness: [[0, 1, 0, 0]],
     radar_shipped: [{ label: "alpha", count: 1 }],
     radar_live: [{ label: "alpha", count: 1 }],
     radar_mode: "scope"

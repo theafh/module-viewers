@@ -1,6 +1,7 @@
 use chrono::{Datelike, Days, NaiveDate};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use serde::ser::SerializeSeq;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::dates::{PLAUSIBLE_FLOOR, SERIES_FLOOR};
@@ -41,6 +42,10 @@ pub struct Dashboard {
     /// The page's project filter, as the query spells it: `all` or a repository
     /// id. A drill-down link carries it so the list opens on the same project.
     pub project: String,
+    /// The shared day axis: every day the five daily series chart, sorted and
+    /// formatted once. A daily point carries its index into this array instead
+    /// of repeating the day string on every row.
+    pub days: Vec<String>,
     pub counts: Counts,
     pub weekly: Vec<WeekPoint>,
     pub cumulative: Vec<CumPoint>,
@@ -79,12 +84,24 @@ pub struct WeekPoint {
     pub deferred: i64,
 }
 
-#[derive(Debug, Serialize)]
+/// One cumulative point, serialized as `[dayIndex, shipped, cumulative, trend]`.
+#[derive(Debug)]
 pub struct CumPoint {
-    pub date: String,
+    pub day_index: usize,
     pub shipped: i64,
     pub cumulative: i64,
     pub trend: f64,
+}
+
+impl Serialize for CumPoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(4))?;
+        seq.serialize_element(&self.day_index)?;
+        seq.serialize_element(&self.shipped)?;
+        seq.serialize_element(&self.cumulative)?;
+        seq.serialize_element(&self.trend)?;
+        seq.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -93,35 +110,83 @@ pub struct DayCount {
     pub count: i64,
 }
 
-#[derive(Debug, Serialize)]
+/// One live-backlog point, serialized as `[dayIndex, live, trend]`.
+#[derive(Debug)]
 pub struct LivePoint {
-    pub date: String,
+    pub day_index: usize,
     pub live: i64,
     pub trend: f64,
 }
 
-#[derive(Debug, Serialize)]
+impl Serialize for LivePoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(3))?;
+        seq.serialize_element(&self.day_index)?;
+        seq.serialize_element(&self.live)?;
+        seq.serialize_element(&self.trend)?;
+        seq.end()
+    }
+}
+
+/// One mean-age point, serialized as `[dayIndex, avg_age, trend, n]`.
+#[derive(Debug)]
 pub struct AgePoint {
-    pub date: String,
+    pub day_index: usize,
     pub avg_age: f64,
     pub trend: f64,
     pub n: usize,
 }
 
-#[derive(Debug, Serialize)]
+impl Serialize for AgePoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(4))?;
+        seq.serialize_element(&self.day_index)?;
+        seq.serialize_element(&self.avg_age)?;
+        seq.serialize_element(&self.trend)?;
+        seq.serialize_element(&self.n)?;
+        seq.end()
+    }
+}
+
+/// One cycle-time point, serialized as `[dayIndex, avg_cycle, trend, n]`.
+#[derive(Debug)]
 pub struct CyclePoint {
-    pub date: String,
+    pub day_index: usize,
     pub avg_cycle: f64,
     pub trend: f64,
     pub n: usize,
 }
 
-#[derive(Debug, Serialize)]
+impl Serialize for CyclePoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(4))?;
+        seq.serialize_element(&self.day_index)?;
+        seq.serialize_element(&self.avg_cycle)?;
+        seq.serialize_element(&self.trend)?;
+        seq.serialize_element(&self.n)?;
+        seq.end()
+    }
+}
+
+/// One staleness point, serialized as
+/// `[dayIndex, over_30, over_90, over_180]`.
+#[derive(Debug)]
 pub struct StalenessPoint {
-    pub date: String,
+    pub day_index: usize,
     pub over_30: i64,
     pub over_90: i64,
     pub over_180: i64,
+}
+
+impl Serialize for StalenessPoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(4))?;
+        seq.serialize_element(&self.day_index)?;
+        seq.serialize_element(&self.over_30)?;
+        seq.serialize_element(&self.over_90)?;
+        seq.serialize_element(&self.over_180)?;
+        seq.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -261,13 +326,87 @@ pub fn dashboard(
     }
 
     let weekly = weekly_points(&created_c, &shipped_c, &deferred_c, today);
-    let cumulative = cumulative_points(&shipped_c, today);
     let (shipped_calendar, calendar_peak_shipped) = calendar(&shipped_c, today);
     let (created_calendar, calendar_peak_created) = calendar(&created_c, today);
-    let live_backlog = live_points(tasks, today);
-    let mean_age = age_points(tasks, today);
-    let cycle = cycle_points(tasks, today);
-    let staleness = staleness_points(tasks, today);
+    let cumulative_rows = cumulative_points(&shipped_c, today);
+    let live_rows = live_points(tasks, today);
+    let age_rows = age_points(tasks, today);
+    let cycle_rows = cycle_points(tasks, today);
+    let staleness_rows = staleness_points(tasks, today);
+
+    // The shared day axis is the sorted union of the days the five daily
+    // series carry, formatted once. Each daily point then stores its index into
+    // this array instead of repeating the day string.
+    let mut day_set: BTreeSet<NaiveDate> = BTreeSet::new();
+    for (day, ..) in &cumulative_rows {
+        day_set.insert(*day);
+    }
+    for (day, ..) in &live_rows {
+        day_set.insert(*day);
+    }
+    for (day, ..) in &age_rows {
+        day_set.insert(*day);
+    }
+    for (day, ..) in &cycle_rows {
+        day_set.insert(*day);
+    }
+    for (day, ..) in &staleness_rows {
+        day_set.insert(*day);
+    }
+    let days: Vec<String> = day_set
+        .iter()
+        .map(|day| crate::dates::format_date(*day))
+        .collect();
+    let index: BTreeMap<NaiveDate, usize> = day_set
+        .iter()
+        .enumerate()
+        .map(|(at, day)| (*day, at))
+        .collect();
+
+    let cumulative = cumulative_rows
+        .into_iter()
+        .map(|(day, shipped, cumulative, trend)| CumPoint {
+            day_index: index[&day],
+            shipped,
+            cumulative,
+            trend,
+        })
+        .collect();
+    let live_backlog = live_rows
+        .into_iter()
+        .map(|(day, live, trend)| LivePoint {
+            day_index: index[&day],
+            live,
+            trend,
+        })
+        .collect();
+    let mean_age = age_rows
+        .into_iter()
+        .map(|(day, avg_age, trend, n)| AgePoint {
+            day_index: index[&day],
+            avg_age,
+            trend,
+            n,
+        })
+        .collect();
+    let cycle = cycle_rows
+        .into_iter()
+        .map(|(day, avg_cycle, trend, n)| CyclePoint {
+            day_index: index[&day],
+            avg_cycle,
+            trend,
+            n,
+        })
+        .collect();
+    let staleness = staleness_rows
+        .into_iter()
+        .map(|(day, over_30, over_90, over_180)| StalenessPoint {
+            day_index: index[&day],
+            over_30,
+            over_90,
+            over_180,
+        })
+        .collect();
     let (radar_shipped, radar_live) = radar(tasks, mode);
 
     Dashboard {
@@ -279,6 +418,7 @@ pub fn dashboard(
         .to_string(),
         project_label: project_label.to_string(),
         project: "all".to_string(),
+        days,
         counts: Counts {
             tasks: tasks.len(),
             finished,
@@ -368,7 +508,10 @@ fn weekly_points(
     points
 }
 
-fn cumulative_points(shipped: &BTreeMap<NaiveDate, i64>, today: NaiveDate) -> Vec<CumPoint> {
+fn cumulative_points(
+    shipped: &BTreeMap<NaiveDate, i64>,
+    today: NaiveDate,
+) -> Vec<(NaiveDate, i64, i64, f64)> {
     if shipped.is_empty() {
         return Vec::new();
     }
@@ -403,12 +546,7 @@ fn cumulative_points(shipped: &BTreeMap<NaiveDate, i64>, today: NaiveDate) -> Ve
     let trend = linreg(&values);
     rows.into_iter()
         .zip(trend)
-        .map(|((date, shipped, cumulative), trend)| CumPoint {
-            date: crate::dates::format_date(date),
-            shipped,
-            cumulative,
-            trend: round_to(trend, 2),
-        })
+        .map(|((date, shipped, cumulative), trend)| (date, shipped, cumulative, round_to(trend, 2)))
         .collect()
 }
 
@@ -449,7 +587,7 @@ fn leave_day(task: &TaskRecord, today: NaiveDate) -> Option<NaiveDate> {
     })
 }
 
-fn live_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<LivePoint> {
+fn live_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<(NaiveDate, i64, f64)> {
     if tasks.is_empty() {
         return Vec::new();
     }
@@ -492,11 +630,7 @@ fn live_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<LivePoint> {
     let trend = linreg(&values);
     rows.into_iter()
         .zip(trend)
-        .map(|((date, live), trend)| LivePoint {
-            date: crate::dates::format_date(date),
-            live,
-            trend: round_to(trend, 2),
-        })
+        .map(|((date, live), trend)| (date, live, round_to(trend, 2)))
         .collect()
 }
 
@@ -510,7 +644,7 @@ fn live_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<LivePoint> {
 /// The walk is linear in days plus tasks: each threshold sorts its activation
 /// days once, then a cursor advances as the days move, so no day revisits every
 /// task.
-fn staleness_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<StalenessPoint> {
+fn staleness_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<(NaiveDate, i64, i64, i64)> {
     let Some(first) = tasks
         .iter()
         .filter(|task| task.kind == TaskKind::Live)
@@ -536,12 +670,7 @@ fn staleness_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<StalenessPoin
             }
             counts[index] = cursors[index] as i64;
         }
-        rows.push(StalenessPoint {
-            date: crate::dates::format_date(cur),
-            over_30: counts[0],
-            over_90: counts[1],
-            over_180: counts[2],
-        });
+        rows.push((cur, counts[0], counts[1], counts[2]));
         match cur.checked_add_days(Days::new(1)) {
             Some(next) => cur = next,
             None => break,
@@ -572,7 +701,7 @@ fn activation_days(tasks: &[TaskRecord], days: i64) -> Vec<NaiveDate> {
     activation
 }
 
-fn age_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<AgePoint> {
+fn age_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<(NaiveDate, f64, f64, usize)> {
     age_points_counted(tasks, today).0
 }
 
@@ -593,7 +722,10 @@ fn age_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<AgePoint> {
 /// Only a day that holds at least one unfinished task emits a point, so an
 /// empty backlog leaves the series short instead of reporting an average of 0,
 /// and the trend is fitted to exactly the days the payload carries.
-fn age_points_counted(tasks: &[TaskRecord], today: NaiveDate) -> (Vec<AgePoint>, usize) {
+fn age_points_counted(
+    tasks: &[TaskRecord],
+    today: NaiveDate,
+) -> (Vec<(NaiveDate, f64, f64, usize)>, usize) {
     if tasks.is_empty() {
         return (Vec::new(), 0);
     }
@@ -676,12 +808,7 @@ fn age_points_counted(tasks: &[TaskRecord], today: NaiveDate) -> (Vec<AgePoint>,
     let points = rows
         .into_iter()
         .zip(trend)
-        .map(|((date, avg, n), trend)| AgePoint {
-            date: crate::dates::format_date(date),
-            avg_age: round_to(avg, 2),
-            trend: round_to(trend, 2),
-            n,
-        })
+        .map(|((date, avg, n), trend)| (date, round_to(avg, 2), round_to(trend, 2), n))
         .collect();
     (points, steps)
 }
@@ -694,7 +821,7 @@ fn age_points_counted(tasks: &[TaskRecord], today: NaiveDate) -> (Vec<AgePoint>,
 /// `today - created` instead of a mistyped future year's raw span, floored at zero
 /// when `created` is itself after today, so a task created after today contributes
 /// 0 rather than a negative `today - created`.
-fn cycle_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<CyclePoint> {
+fn cycle_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<(NaiveDate, f64, f64, usize)> {
     let mut sums: BTreeMap<NaiveDate, (i64, usize)> = BTreeMap::new();
     for task in tasks {
         if task.kind != TaskKind::Finished {
@@ -742,12 +869,7 @@ fn cycle_points(tasks: &[TaskRecord], today: NaiveDate) -> Vec<CyclePoint> {
     let trend = linreg_at(&offsets, &values);
     rows.into_iter()
         .zip(trend)
-        .map(|((date, avg, n), trend)| CyclePoint {
-            date: crate::dates::format_date(date),
-            avg_cycle: round_to(avg, 2),
-            trend: round_to(trend, 2),
-            n,
-        })
+        .map(|((date, avg, n), trend)| (date, round_to(avg, 2), round_to(trend, 2), n))
         .collect()
 }
 
@@ -896,8 +1018,8 @@ fn round_to(value: f64, places: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgePoint, RadarMode, TaskRecord, age_points, age_points_counted, cumulative_points,
-        dashboard, monday, weekly_points,
+        RadarMode, TaskRecord, age_points, age_points_counted, cumulative_points, dashboard,
+        monday, weekly_points,
     };
     use crate::dates::{PLAUSIBLE_FLOOR, SERIES_FLOOR};
     use crate::harvest::TaskKind;
@@ -934,7 +1056,10 @@ mod tests {
     /// The pre-change `age_points`: a day loop with an inner task loop, kept
     /// beside the sweep so the equivalence test compares against the exact
     /// shape the sweep replaced. It is test-only and never runs in production.
-    fn age_points_by_day_and_task(tasks: &[TaskRecord], today: NaiveDate) -> Vec<AgePoint> {
+    fn age_points_by_day_and_task(
+        tasks: &[TaskRecord],
+        today: NaiveDate,
+    ) -> Vec<(NaiveDate, f64, f64, usize)> {
         if tasks.is_empty() {
             return Vec::new();
         }
@@ -980,11 +1105,8 @@ mod tests {
         let trend = super::linreg_at(&offsets, &values);
         rows.into_iter()
             .zip(trend)
-            .map(|((date, avg, n), trend)| AgePoint {
-                date: crate::dates::format_date(date),
-                avg_age: super::round_to(avg, 2),
-                trend: super::round_to(trend, 2),
-                n,
+            .map(|((date, avg, n), trend)| {
+                (date, super::round_to(avg, 2), super::round_to(trend, 2), n)
             })
             .collect()
     }
@@ -992,22 +1114,25 @@ mod tests {
     /// Compare the sweep against the pre-change loop field by field. Both
     /// produce the same integer total and the same rounded output, so the
     /// floats compare bit for bit and no float equality lint applies.
-    fn assert_same_age_points(actual: &[AgePoint], expected: &[AgePoint]) {
+    fn assert_same_age_points(
+        actual: &[(NaiveDate, f64, f64, usize)],
+        expected: &[(NaiveDate, f64, f64, usize)],
+    ) {
         assert_eq!(actual.len(), expected.len(), "the day range differs");
         for (actual, expected) in actual.iter().zip(expected) {
-            assert_eq!(actual.date, expected.date);
-            assert_eq!(actual.n, expected.n, "n differs at {}", actual.date);
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(actual.3, expected.3, "n differs at {}", actual.0);
             assert_eq!(
-                actual.avg_age.to_bits(),
-                expected.avg_age.to_bits(),
+                actual.1.to_bits(),
+                expected.1.to_bits(),
                 "avg_age differs at {}",
-                actual.date
+                actual.0
             );
             assert_eq!(
-                actual.trend.to_bits(),
-                expected.trend.to_bits(),
+                actual.2.to_bits(),
+                expected.2.to_bits(),
                 "trend differs at {}",
-                actual.date
+                actual.0
             );
         }
     }
@@ -1078,19 +1203,21 @@ mod tests {
         let legacy = age_points_by_day_and_task(&tasks, today);
         assert_same_age_points(&sweep, &legacy);
         assert!(
-            sweep.iter().all(|point| point.n > 0),
+            sweep.iter().all(|point| point.3 > 0),
             "no emitted point carries an empty backlog"
         );
         assert!(
-            !sweep.iter().any(|point| point.date == "2026-06-08"),
+            !sweep
+                .iter()
+                .any(|point| crate::dates::format_date(point.0) == "2026-06-08"),
             "the empty-backlog day emits no point"
         );
         let out_of_order = sweep
             .iter()
-            .find(|point| point.date == "2026-06-06")
+            .find(|point| crate::dates::format_date(point.0) == "2026-06-06")
             .expect("the out-of-order record's created day");
         assert_eq!(
-            out_of_order.n, 2,
+            out_of_order.3, 2,
             "the leave-before-created record must not inflate the count"
         );
     }
@@ -1136,7 +1263,7 @@ mod tests {
             "the sweep emits one point per unfinished day"
         );
         assert!(
-            points.iter().all(|point| point.n > 0),
+            points.iter().all(|point| point.3 > 0),
             "no emitted point carries an empty backlog"
         );
     }
@@ -1203,7 +1330,7 @@ mod tests {
         ];
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let first = board.live_backlog.first().expect("first point");
-        assert_eq!(first.date, "2005-04-07");
+        assert_eq!(board.days[first.day_index], "2005-04-07");
         assert_eq!(first.live, 2, "one fold, not a double count");
         let ancient = board
             .radar_live
@@ -1239,7 +1366,7 @@ mod tests {
         ];
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let first = board.cumulative.first().expect("first point");
-        assert_eq!(first.date, "2005-04-07");
+        assert_eq!(board.days[first.day_index], "2005-04-07");
         assert_eq!(first.shipped, 1);
         assert_eq!(first.cumulative, 2, "one fold, not a double count");
         let span = (today - PLAUSIBLE_FLOOR).num_days();
@@ -1267,7 +1394,7 @@ mod tests {
         )];
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let first = board.mean_age.first().expect("first point");
-        assert_eq!(first.date, "2005-04-07");
+        assert_eq!(board.days[first.day_index], "2005-04-07");
         assert_eq!(first.n, 1);
         let expected = (PLAUSIBLE_FLOOR - created).num_days() as f64;
         assert_eq!(
@@ -1279,11 +1406,11 @@ mod tests {
             !board
                 .mean_age
                 .iter()
-                .any(|point| point.date == "2026-06-01"),
+                .any(|point| board.days[point.day_index] == "2026-06-01"),
             "the ship day leaves the backlog, so it carries no point"
         );
         assert_eq!(
-            board.mean_age.last().expect("last point").date,
+            board.days[board.mean_age.last().expect("last point").day_index],
             "2026-05-31",
             "the series ends on the last day that holds the task"
         );
@@ -1310,7 +1437,7 @@ mod tests {
             "only the one unfinished day emits a point"
         );
         let only = board.mean_age.first().expect("the only point");
-        assert_eq!(only.date, "2026-06-01");
+        assert_eq!(board.days[only.day_index], "2026-06-01");
         assert_eq!(only.n, 1);
     }
 
@@ -1342,7 +1469,8 @@ mod tests {
             !board
                 .mean_age
                 .iter()
-                .any(|point| point.date == "2026-06-03" || point.date == "2026-06-04"),
+                .any(|point| board.days[point.day_index] == "2026-06-03"
+                    || board.days[point.day_index] == "2026-06-04"),
             "neither gap day carries a point"
         );
         assert!(
@@ -1353,14 +1481,14 @@ mod tests {
             board
                 .mean_age
                 .iter()
-                .any(|point| point.date == "2026-06-02"),
+                .any(|point| board.days[point.day_index] == "2026-06-02"),
             "the day before the gap carries a point"
         );
         assert!(
             board
                 .mean_age
                 .iter()
-                .any(|point| point.date == "2026-06-05"),
+                .any(|point| board.days[point.day_index] == "2026-06-05"),
             "the day after the gap carries a point"
         );
     }
@@ -1408,21 +1536,21 @@ mod tests {
         let age_on_create = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-01")
+            .find(|point| board.days[point.day_index] == "2026-06-01")
             .expect("age");
         // Finished left the same day; deferred is still open (age 0).
         assert_eq!(age_on_create.n, 1);
         let age_next = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-02")
+            .find(|point| board.days[point.day_index] == "2026-06-02")
             .expect("age");
         // Deferred still open plus the live task created that day.
         assert_eq!(age_next.n, 2);
         let age_after_defer = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-03")
+            .find(|point| board.days[point.day_index] == "2026-06-03")
             .expect("age");
         // Deferred left; only the live task remains unfinished.
         assert_eq!(age_after_defer.n, 1);
@@ -1472,7 +1600,7 @@ mod tests {
         let early = board
             .cumulative
             .iter()
-            .find(|point| point.date == "2026-06-01")
+            .find(|point| board.days[point.day_index] == "2026-06-01")
             .expect("early ship day");
         assert_eq!(early.shipped, 1);
         let last = board.cumulative.last().expect("cumulative");
@@ -1625,11 +1753,11 @@ mod tests {
 
         let first = board.staleness.first().expect("first day");
         assert_eq!(
-            first.date, "2026-01-01",
+            board.days[first.day_index], "2026-01-01",
             "the walk starts on the first live created day"
         );
         let last = board.staleness.last().expect("last day");
-        assert_eq!(last.date, "2026-11-07");
+        assert_eq!(board.days[last.day_index], "2026-11-07");
         assert_eq!(last.over_30, 4, "a, b, c, and e are at least 30 days stale");
         assert_eq!(last.over_90, 2, "b and c are at least 90 days stale");
         assert_eq!(last.over_180, 1, "only c is at least 180 days stale");
@@ -1637,7 +1765,7 @@ mod tests {
         let october_eighth = board
             .staleness
             .iter()
-            .find(|point| point.date == "2026-10-08")
+            .find(|point| board.days[point.day_index] == "2026-10-08")
             .expect("the day the 30-day line reaches a's activation");
         assert_eq!(
             october_eighth.over_30, 3,
@@ -1649,7 +1777,7 @@ mod tests {
         let before_created = board
             .staleness
             .iter()
-            .find(|point| point.date == "2026-09-30")
+            .find(|point| board.days[point.day_index] == "2026-09-30")
             .expect("the day before e exists");
         assert_eq!(
             before_created.over_30, 2,
@@ -1658,7 +1786,7 @@ mod tests {
         let created_day = board
             .staleness
             .iter()
-            .find(|point| point.date == "2026-10-01")
+            .find(|point| board.days[point.day_index] == "2026-10-01")
             .expect("e's created day");
         assert_eq!(
             created_day.over_30, 3,
@@ -1969,7 +2097,7 @@ mod tests {
         ];
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let last = board.cumulative.last().expect("the last cumulative point");
-        assert_eq!(last.date, "2026-06-10");
+        assert_eq!(board.days[last.day_index], "2026-06-10");
         assert_eq!(
             last.cumulative, board.counts.shipped_events as i64,
             "the folded ship still reaches the line's end"
@@ -2119,7 +2247,7 @@ mod tests {
             "the weekly series stays inside the 104-week window"
         );
         assert_eq!(
-            board.cumulative.first().expect("first point").date,
+            board.days[board.cumulative.first().expect("first point").day_index],
             "2005-04-07",
             "the pre-floor ship folds into the plausible floor"
         );
@@ -2461,8 +2589,8 @@ mod tests {
         shipped.insert(day(2026, 7, 1), 1);
         let cumulative = cumulative_points(&shipped, today);
         assert_eq!(cumulative.len(), 1, "the cumulative walk yields one row");
-        assert_eq!(cumulative[0].date, "2026-06-10");
-        assert_eq!(cumulative[0].cumulative, 1);
+        assert_eq!(crate::dates::format_date(cumulative[0].0), "2026-06-10");
+        assert_eq!(cumulative[0].2, 1);
         let created: BTreeMap<NaiveDate, i64> = BTreeMap::new();
         let deferred: BTreeMap<NaiveDate, i64> = BTreeMap::new();
         let weekly = weekly_points(&created, &shipped, &deferred, today);
@@ -2470,6 +2598,71 @@ mod tests {
         assert_eq!(weekly[0].week, "2026-06-08", "today's Monday");
         assert_eq!(weekly[0].shipped, 1);
         assert_eq!(weekly[0].created, 0);
+    }
+
+    /// Covers: the payload's `days` array holds every day the five daily
+    /// series chart exactly once, in sorted order, and each daily row is an
+    /// index-led tuple whose first element names its day; no daily row
+    /// serializes a `date` string.
+    #[test]
+    fn series_payload_carries_one_shared_day_axis() {
+        let today = day(2026, 6, 10);
+        let tasks = vec![
+            task(
+                "alpha",
+                "scope",
+                TaskKind::Finished,
+                day(2026, 6, 1),
+                Some(day(2026, 6, 3)),
+                Some(day(2026, 6, 3)),
+            ),
+            task(
+                "alpha",
+                "other",
+                TaskKind::Deferred,
+                day(2026, 6, 2),
+                None,
+                Some(day(2026, 6, 5)),
+            ),
+            task("alpha", "live", TaskKind::Live, day(2026, 6, 4), None, None),
+        ];
+        let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
+        let mut sorted = board.days.clone();
+        sorted.sort();
+        assert_eq!(board.days, sorted, "the day axis is sorted");
+        let unique: std::collections::BTreeSet<&String> = board.days.iter().collect();
+        assert_eq!(unique.len(), board.days.len(), "each day appears once");
+
+        let payload = serde_json::to_value(&board).expect("serialize the dashboard");
+        for name in [
+            "cumulative",
+            "live_backlog",
+            "mean_age",
+            "cycle",
+            "staleness",
+        ] {
+            let rows = payload[name]
+                .as_array()
+                .expect("the daily series is an array");
+            for row in rows {
+                let tuple = row.as_array().expect("a daily row is an index-led tuple");
+                let index = tuple[0].as_u64().expect("the first slot is the day index") as usize;
+                assert!(
+                    index < board.days.len(),
+                    "{name} row indexes the shared day axis"
+                );
+                assert!(
+                    row.get("date").is_none(),
+                    "{name} carries no date string in the payload"
+                );
+            }
+        }
+        assert_eq!(
+            payload["cumulative"][0][0].as_u64(),
+            Some(2),
+            "the cumulative row points at the day 2026-06-03"
+        );
+        assert_eq!(board.days[2], "2026-06-03");
     }
 
     /// Covers: a task created after today stays out of today's backlog row and
@@ -2491,7 +2684,10 @@ mod tests {
         ];
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let last = board.live_backlog.last().expect("the last backlog row");
-        assert_eq!(last.date, "2026-06-10", "the backlog ends at today");
+        assert_eq!(
+            board.days[last.day_index], "2026-06-10",
+            "the backlog ends at today"
+        );
         assert_eq!(
             last.live, 1,
             "the after-today task stays out of today's row"
@@ -2500,7 +2696,7 @@ mod tests {
             board
                 .mean_age
                 .iter()
-                .all(|point| point.date.as_str() <= "2026-06-10"),
+                .all(|point| board.days[point.day_index].as_str() <= "2026-06-10"),
             "no mean-age point is dated after today"
         );
         assert!(
@@ -2510,7 +2706,7 @@ mod tests {
         let today_age = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-10")
+            .find(|point| board.days[point.day_index] == "2026-06-10")
             .expect("today's mean-age point");
         assert_eq!(
             today_age.n, 1,
@@ -2523,13 +2719,19 @@ mod tests {
             1,
             "a series whose every task lies after today still yields today's row"
         );
-        assert_eq!(only_future.live_backlog[0].date, "2026-06-10");
+        assert_eq!(
+            only_future.days[only_future.live_backlog[0].day_index],
+            "2026-06-10"
+        );
         assert_eq!(only_future.live_backlog[0].live, 0);
         assert!(
             only_future
                 .mean_age
                 .iter()
-                .all(|point| point.date.as_str() <= "2026-06-10" && point.n > 0),
+                .all(
+                    |point| only_future.days[point.day_index].as_str() <= "2026-06-10"
+                        && point.n > 0
+                ),
             "the future-only fixture carries no point after today"
         );
     }
@@ -2549,12 +2751,12 @@ mod tests {
         )];
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let last = board.live_backlog.last().expect("the last backlog row");
-        assert_eq!(last.date, "2026-06-10");
+        assert_eq!(board.days[last.day_index], "2026-06-10");
         assert_eq!(last.live, 1, "the task stays in the backlog through today");
         let today_age = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-10")
+            .find(|point| board.days[point.day_index] == "2026-06-10")
             .expect("today's mean-age point");
         assert_eq!(today_age.n, 1);
         assert_eq!(
@@ -2600,14 +2802,14 @@ mod tests {
         let yesterday = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-06-09")
+            .find(|point| board.days[point.day_index] == "2026-06-09")
             .expect("the day before today");
         assert_eq!(
             yesterday.live, 3,
             "the deferred task still counts the day before today"
         );
         let last = board.live_backlog.last().expect("the last backlog row");
-        assert_eq!(last.date, "2026-06-10");
+        assert_eq!(board.days[last.day_index], "2026-06-10");
         assert_eq!(
             last.live, 2,
             "the future-leaving deferred task leaves today while the finished and live tasks stay"
@@ -2616,7 +2818,7 @@ mod tests {
         let today_age = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-10")
+            .find(|point| board.days[point.day_index] == "2026-06-10")
             .expect("today's mean-age point");
         assert_eq!(
             today_age.n, 2,
@@ -2693,7 +2895,7 @@ mod tests {
         let june_fourth = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-06-04")
+            .find(|point| board.days[point.day_index] == "2026-06-04")
             .expect("the day before the leave day");
         assert_eq!(
             june_fourth.live, 2,
@@ -2702,7 +2904,7 @@ mod tests {
         let june_fifth = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-06-05")
+            .find(|point| board.days[point.day_index] == "2026-06-05")
             .expect("the leave day");
         assert_eq!(
             june_fifth.live, 1,
@@ -2716,7 +2918,7 @@ mod tests {
         let today_age = board
             .mean_age
             .iter()
-            .find(|point| point.date == "2026-06-10")
+            .find(|point| board.days[point.day_index] == "2026-06-10")
             .expect("today's mean-age point");
         assert_eq!(today_age.n, 1, "the future row adds nothing to the average");
         assert_eq!(
@@ -2860,7 +3062,7 @@ mod tests {
         let june_second = board
             .cycle
             .iter()
-            .find(|point| point.date == "2026-06-02")
+            .find(|point| board.days[point.day_index] == "2026-06-02")
             .expect("the first ship day");
         assert_eq!(june_second.n, 1);
         assert_eq!(june_second.avg_cycle.to_bits(), 3.0_f64.to_bits());
@@ -2868,7 +3070,7 @@ mod tests {
         let june_fifth = board
             .cycle
             .iter()
-            .find(|point| point.date == "2026-06-05")
+            .find(|point| board.days[point.day_index] == "2026-06-05")
             .expect("the shared ship day");
         assert_eq!(june_fifth.n, 2, "both tasks count on the shared ship day");
         assert_eq!(
@@ -2880,7 +3082,7 @@ mod tests {
         let june_eighth = board
             .cycle
             .iter()
-            .find(|point| point.date == "2026-06-08")
+            .find(|point| board.days[point.day_index] == "2026-06-08")
             .expect("the last ship day");
         assert_eq!(june_eighth.n, 1);
         assert_eq!(june_eighth.avg_cycle.to_bits(), 10.0_f64.to_bits());
@@ -2926,14 +3128,15 @@ mod tests {
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         assert_eq!(board.cycle.len(), 1, "only the shipped task contributes");
         let only = board.cycle.first().expect("the only point");
-        assert_eq!(only.date, "2026-06-03");
+        assert_eq!(board.days[only.day_index], "2026-06-03");
         assert_eq!(only.n, 1);
         assert_eq!(only.avg_cycle.to_bits(), 2.0_f64.to_bits());
         assert!(
             !board
                 .cycle
                 .iter()
-                .any(|point| point.date == "2026-06-04" || point.date == "2026-06-05"),
+                .any(|point| board.days[point.day_index] == "2026-06-04"
+                    || board.days[point.day_index] == "2026-06-05"),
             "the deferred and unshipped rows carry no point"
         );
     }
@@ -2954,7 +3157,7 @@ mod tests {
         let board = dashboard(&tasks, today, RadarMode::Scope, "alpha");
         let only = board.cycle.first().expect("the clamped point");
         assert_eq!(
-            only.date, "2026-06-05",
+            board.days[only.day_index], "2026-06-05",
             "the point sits on the created day, not the earlier ship day"
         );
         assert_eq!(only.n, 1);
@@ -2984,7 +3187,10 @@ mod tests {
             "alpha",
         );
         let point = same_day.cycle.first().expect("the future-ship point");
-        assert_eq!(point.date, "2026-06-10", "the point folds onto today");
+        assert_eq!(
+            same_day.days[point.day_index], "2026-06-10",
+            "the point folds onto today"
+        );
         assert_eq!(point.n, 1);
         assert_eq!(point.avg_cycle.to_bits(), 0.0_f64.to_bits());
 
@@ -3004,7 +3210,7 @@ mod tests {
             "alpha",
         );
         let point = ten_days.cycle.first().expect("the ten-day point");
-        assert_eq!(point.date, "2026-06-10");
+        assert_eq!(ten_days.days[point.day_index], "2026-06-10");
         assert_eq!(point.n, 1);
         assert_eq!(point.avg_cycle.to_bits(), 10.0_f64.to_bits());
 
@@ -3024,7 +3230,7 @@ mod tests {
             "alpha",
         );
         let point = after_today.cycle.first().expect("the future-created point");
-        assert_eq!(point.date, "2026-06-10");
+        assert_eq!(after_today.days[point.day_index], "2026-06-10");
         assert_eq!(point.n, 1);
         assert_eq!(point.avg_cycle.to_bits(), 0.0_f64.to_bits());
 
@@ -3043,7 +3249,7 @@ mod tests {
             "alpha",
         );
         let point = past.cycle.first().expect("the past-ship point");
-        assert_eq!(point.date, "2026-06-05");
+        assert_eq!(past.days[point.day_index], "2026-06-05");
         assert_eq!(point.n, 1);
         assert_eq!(point.avg_cycle.to_bits(), 4.0_f64.to_bits());
 
@@ -3082,7 +3288,7 @@ mod tests {
         let point = board
             .cycle
             .iter()
-            .find(|point| point.date == "2026-06-10")
+            .find(|point| board.days[point.day_index] == "2026-06-10")
             .expect("the shared today point");
         assert_eq!(point.n, 3, "all three future-dated rows count on today");
         // The mean of 0, 10, and 0 days, rounded to two places.

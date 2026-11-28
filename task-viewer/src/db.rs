@@ -4027,13 +4027,13 @@ mod tests {
         let before = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-05-19")
+            .find(|point| board.days[point.day_index] == "2026-05-19")
             .expect("the day before the ship day");
         assert_eq!(before.live, 1, "the row is still in the backlog");
         let on_ship = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-05-20")
+            .find(|point| board.days[point.day_index] == "2026-05-20")
             .expect("the ship day");
         assert_eq!(
             on_ship.live, 0,
@@ -4043,7 +4043,7 @@ mod tests {
             board
                 .mean_age
                 .iter()
-                .all(|point| point.date != "2026-05-20"),
+                .all(|point| board.days[point.day_index] != "2026-05-20"),
             "the mean age drops the row on the day it leaves"
         );
         assert_eq!(board.counts.finished, 1);
@@ -4224,7 +4224,7 @@ mod tests {
         let on_fallback = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-06-08")
+            .find(|point| board.days[point.day_index] == "2026-06-08")
             .expect("the fallback day");
         assert_eq!(
             on_fallback.live, 0,
@@ -4287,7 +4287,7 @@ mod tests {
         let on_created = board
             .live_backlog
             .iter()
-            .find(|point| point.date == "2026-05-04")
+            .find(|point| board.days[point.day_index] == "2026-05-04")
             .expect("the created day");
         assert_eq!(
             on_created.live, 0,
@@ -4479,7 +4479,11 @@ mod tests {
             "repo",
         );
         assert_eq!(
-            board.staleness.first().expect("the first charted day").date,
+            board.days[board
+                .staleness
+                .first()
+                .expect("the first charted day")
+                .day_index],
             "2026-05-01",
             "the card starts on the task's created day"
         );

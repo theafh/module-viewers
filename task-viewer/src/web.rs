@@ -2412,18 +2412,9 @@ fn charts_csv_text(board: &series::Dashboard) -> String {
         push_chart_row(&mut out, "deferred", &week.week, &week.deferred.to_string());
     }
     for point in &board.cumulative {
-        push_chart_row(
-            &mut out,
-            "cumulative",
-            &point.date,
-            &point.cumulative.to_string(),
-        );
-        push_chart_row(
-            &mut out,
-            "cumulative_trend",
-            &point.date,
-            &chart_value(point.trend),
-        );
+        let day = &board.days[point.day_index];
+        push_chart_row(&mut out, "cumulative", day, &point.cumulative.to_string());
+        push_chart_row(&mut out, "cumulative_trend", day, &chart_value(point.trend));
     }
     for point in &board.shipped_calendar {
         push_chart_row(
@@ -2442,59 +2433,38 @@ fn charts_csv_text(board: &series::Dashboard) -> String {
         );
     }
     for point in &board.live_backlog {
-        push_chart_row(&mut out, "backlog", &point.date, &point.live.to_string());
-        push_chart_row(
-            &mut out,
-            "backlog_trend",
-            &point.date,
-            &chart_value(point.trend),
-        );
+        let day = &board.days[point.day_index];
+        push_chart_row(&mut out, "backlog", day, &point.live.to_string());
+        push_chart_row(&mut out, "backlog_trend", day, &chart_value(point.trend));
     }
     for point in &board.mean_age {
-        push_chart_row(
-            &mut out,
-            "mean_age",
-            &point.date,
-            &chart_value(point.avg_age),
-        );
-        push_chart_row(
-            &mut out,
-            "mean_age_trend",
-            &point.date,
-            &chart_value(point.trend),
-        );
+        let day = &board.days[point.day_index];
+        push_chart_row(&mut out, "mean_age", day, &chart_value(point.avg_age));
+        push_chart_row(&mut out, "mean_age_trend", day, &chart_value(point.trend));
     }
     for point in &board.cycle {
-        push_chart_row(
-            &mut out,
-            "cycle",
-            &point.date,
-            &chart_value(point.avg_cycle),
-        );
-        push_chart_row(
-            &mut out,
-            "cycle_trend",
-            &point.date,
-            &chart_value(point.trend),
-        );
+        let day = &board.days[point.day_index];
+        push_chart_row(&mut out, "cycle", day, &chart_value(point.avg_cycle));
+        push_chart_row(&mut out, "cycle_trend", day, &chart_value(point.trend));
     }
     for point in &board.staleness {
+        let day = &board.days[point.day_index];
         push_chart_row(
             &mut out,
             "staleness_over_30",
-            &point.date,
+            day,
             &point.over_30.to_string(),
         );
         push_chart_row(
             &mut out,
             "staleness_over_90",
-            &point.date,
+            day,
             &point.over_90.to_string(),
         );
         push_chart_row(
             &mut out,
             "staleness_over_180",
-            &point.date,
+            day,
             &point.over_180.to_string(),
         );
     }
@@ -13268,10 +13238,36 @@ mod tests {
             .cumulative
             .first_mut()
             .expect("the seeded rows chart at least one cumulative day");
-        let day = first.date.clone();
+        let index = first.day_index;
         first.trend = -0.06;
+        let day = board.days[index].clone();
 
         let csv = charts_csv_text(&board);
+        for line in csv.lines().skip(1) {
+            let mut cells = line.split(',');
+            let series = cells.next().unwrap_or_default();
+            let key = cells.next().unwrap_or_default();
+            if [
+                "cumulative",
+                "cumulative_trend",
+                "backlog",
+                "backlog_trend",
+                "mean_age",
+                "mean_age_trend",
+                "cycle",
+                "cycle_trend",
+                "staleness_over_30",
+                "staleness_over_90",
+                "staleness_over_180",
+            ]
+            .contains(&series)
+            {
+                assert!(
+                    board.days.iter().any(|day| day == key),
+                    "the {series} row writes a day from the shared axis: {line}"
+                );
+            }
+        }
         assert!(
             csv.lines()
                 .any(|line| line == format!("cumulative_trend,{day},-0.06")),
@@ -13614,15 +13610,16 @@ mod tests {
             .collect();
         serde_json::json!({
             "counts": {"shipped_events": 10, "created_events": 12, "deferred": 0},
+            "days": ["2026-01-05"],
             "weekly": [{"week": "2026-01-05", "shipped": 1, "created": 2, "deferred": 0}],
-            "cumulative": [{"date": "2026-01-05", "cumulative": 1, "shipped": 1, "trend": 1}],
+            "cumulative": [[0, 1, 1, 1]],
             "shipped_calendar": shipped_calendar,
             "created_calendar": created_calendar,
             "calendar_peak_shipped": 2,
             "calendar_peak_created": 2,
-            "live_backlog": [{"date": "2026-01-05", "live": 1}],
-            "mean_age": [{"date": "2026-01-05", "avg_age": 2, "n": 1}],
-            "staleness": [{"date": "2026-01-05", "over_30": 0, "over_90": 0, "over_180": 0}],
+            "live_backlog": [[0, 1]],
+            "mean_age": [[0, 2, 1]],
+            "staleness": [[0, 0, 0, 0]],
             "radar_shipped": [{"label": "alpha", "count": 1}],
             "radar_live": [{"label": "alpha", "count": 1}],
             "radar_mode": "scope"
@@ -13943,6 +13940,7 @@ mod tests {
             "project": "all",
             "radar_mode": "project",
             "counts": {"shipped_events": 1, "created_events": 1},
+            "days": [],
             "weekly": [],
             "cumulative": [],
             "shipped_calendar": [],
@@ -14090,18 +14088,19 @@ mod tests {
     fn browser_line_overlay_steps_through_rows_with_arrow_keys() {
         let payload = serde_json::json!({
             "counts": {"shipped_events": 3, "created_events": 5},
+            "days": ["2026-01-05", "2026-01-06", "2026-01-07"],
             "weekly": [{"week": "2026-01-05", "shipped": 1, "created": 2}],
             "cumulative": [
-                {"date": "2026-01-05", "cumulative": 1, "shipped": 1, "trend": 1},
-                {"date": "2026-01-06", "cumulative": 2, "shipped": 1, "trend": 1.5},
-                {"date": "2026-01-07", "cumulative": 3, "shipped": 1, "trend": 2}
+                [0, 1, 1, 1],
+                [1, 1, 2, 1.5],
+                [2, 1, 3, 2]
             ],
             "shipped_calendar": [{"date": "2026-01-05", "count": 1}],
             "created_calendar": [{"date": "2026-01-05", "count": 2}],
             "calendar_peak_shipped": 1,
             "calendar_peak_created": 2,
-            "live_backlog": [{"date": "2026-01-05", "live": 1}],
-            "mean_age": [{"date": "2026-01-05", "avg_age": 2, "n": 1}],
+            "live_backlog": [[0, 1]],
+            "mean_age": [[0, 2, 1]],
             "radar_shipped": [{"label": "alpha", "count": 1}],
             "radar_live": [{"label": "alpha", "count": 1}],
             "radar_mode": "scope"
@@ -14354,14 +14353,15 @@ mod tests {
     #[test]
     fn browser_one_bad_field_leaves_only_its_cards_unavailable() {
         let payload = serde_json::json!({
+            "days": ["2026-01-05"],
             "weekly": [{"week": "2026-01-05", "shipped": 1, "created": 2}],
-            "cumulative": [{"date": "2026-01-05", "cumulative": 1, "shipped": 1, "trend": 1}],
+            "cumulative": [[0, 1, 1, 1]],
             "shipped_calendar": "not an array",
             "created_calendar": [{"date": "2026-01-05", "count": 2}],
             "calendar_peak_shipped": 1,
             "calendar_peak_created": 2,
-            "live_backlog": [{"date": "2026-01-05", "live": 1}],
-            "mean_age": [{"date": "2026-01-05", "avg_age": 2, "n": 1}],
+            "live_backlog": [[0, 1]],
+            "mean_age": [[0, 2, 1]],
             "radar_shipped": [{"label": "alpha", "count": 1}],
             "radar_live": [{"label": "alpha", "count": 1}],
             "radar_mode": "scope"
@@ -14430,8 +14430,8 @@ mod tests {
         let mut impossible = fixture_payload();
         impossible["weekly"] =
             serde_json::json!([{"week": "2024-13-45", "shipped": 1, "created": 1}]);
-        impossible["cumulative"] =
-            serde_json::json!([{"date": "2024-13-45", "cumulative": 1, "shipped": 1, "trend": 1}]);
+        impossible["days"] = serde_json::json!(["2026-01-05", "2026-01-12", "2024-13-45"]);
+        impossible["cumulative"] = serde_json::json!([[2, 1, 1, 1]]);
         let impossible_text = impossible.to_string();
         let impossible_config = browser_config(
             false,
@@ -16849,14 +16849,9 @@ mod tests {
     #[test]
     fn browser_singular_day_unit_in_the_mean_tooltips() {
         let mut payload = fixture_payload();
-        payload["mean_age"] = serde_json::json!([
-            {"date": "2026-01-05", "avg_age": 1, "n": 1},
-            {"date": "2026-01-06", "avg_age": 2, "n": 2}
-        ]);
-        payload["cycle"] = serde_json::json!([
-            {"date": "2026-01-05", "avg_cycle": 1, "trend": 1, "n": 1},
-            {"date": "2026-01-06", "avg_cycle": 2, "trend": 1.5, "n": 2}
-        ]);
+        payload["days"] = serde_json::json!(["2026-01-05", "2026-01-06", "2026-01-12"]);
+        payload["mean_age"] = serde_json::json!([[0, 1, 1], [1, 2, 2]]);
+        payload["cycle"] = serde_json::json!([[0, 1, 1, 1], [1, 2, 1.5, 2]]);
         let text = payload.to_string();
         let config = browser_config(false, false, Some(&text), serde_json::json!("#123456"));
         let result = run_browser(
@@ -16946,11 +16941,9 @@ mod tests {
     #[test]
     fn browser_one_day_series_draws_a_dot_and_says_not_enough_days() {
         let mut payload = fixture_payload();
-        payload["cumulative"] =
-            serde_json::json!([{"date": "2026-01-05", "cumulative": 4, "shipped": 4, "trend": 8}]);
-        payload["live_backlog"] = serde_json::json!([{"date": "2026-01-05", "live": 3}]);
-        payload["mean_age"] =
-            serde_json::json!([{"date": "2026-01-05", "avg_age": 2, "trend": 6, "n": 2}]);
+        payload["cumulative"] = serde_json::json!([[0, 4, 4, 8]]);
+        payload["live_backlog"] = serde_json::json!([[0, 3]]);
+        payload["mean_age"] = serde_json::json!([[0, 2, 6, 2]]);
         let payload_text = payload.to_string();
         let config = browser_config(
             false,
@@ -17398,24 +17391,25 @@ mod tests {
             "as_of": "2026-01-12",
             "project": "3",
             "counts": {"shipped_events": 3, "created_events": 5, "deferred": 1},
+            "days": ["2026-01-05", "2026-01-12"],
             "weekly": [
                 {"week": "2026-01-05", "shipped": 1, "created": 2, "deferred": 1},
                 {"week": "2026-01-12", "shipped": 2, "created": 3, "deferred": 0}
             ],
             "cumulative": [
-                {"date": "2026-01-05", "cumulative": 1, "shipped": 1, "trend": 1},
-                {"date": "2026-01-12", "cumulative": 2, "shipped": 1, "trend": 1.5}
+                [0, 1, 1, 1],
+                [1, 1, 2, 1.5]
             ],
             "shipped_calendar": [{"date": "2026-01-05", "count": 1}],
             "created_calendar": [{"date": "2026-01-05", "count": 2}],
             "calendar_peak_shipped": 1,
             "calendar_peak_created": 2,
-            "live_backlog": [{"date": "2026-01-05", "live": 1}],
-            "mean_age": [{"date": "2026-01-05", "avg_age": 2, "n": 1}],
-            "cycle": [{"date": "2026-01-05", "avg_cycle": 3, "trend": 3, "n": 1}],
+            "live_backlog": [[0, 1]],
+            "mean_age": [[0, 2, 1]],
+            "cycle": [[0, 3, 3, 1]],
             "staleness": [
-                {"date": "2026-01-05", "over_30": 1, "over_90": 0, "over_180": 0},
-                {"date": "2026-01-12", "over_30": 2, "over_90": 1, "over_180": 0}
+                [0, 1, 0, 0],
+                [1, 2, 1, 0]
             ],
             "radar_shipped": [{"label": "alpha", "count": 1}],
             "radar_live": [{"label": "alpha", "count": 1}],
@@ -17427,12 +17421,20 @@ mod tests {
     /// x positions land on whole pixels and their midpoints on half pixels.
     fn line_hover_payload() -> serde_json::Value {
         let mut payload = fixture_payload();
+        payload["days"] = serde_json::json!([
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+            "2026-01-12"
+        ]);
         payload["cumulative"] = serde_json::json!([
-            {"date": "2026-01-05", "cumulative": 1, "shipped": 1, "trend": 1},
-            {"date": "2026-01-06", "cumulative": 2, "shipped": 1, "trend": 1.2},
-            {"date": "2026-01-07", "cumulative": 3, "shipped": 2, "trend": 1.4},
-            {"date": "2026-01-08", "cumulative": 3, "shipped": 1, "trend": 1.6},
-            {"date": "2026-01-09", "cumulative": 4, "shipped": 1, "trend": 1.8}
+            [0, 1, 1, 1],
+            [1, 1, 2, 1.2],
+            [2, 2, 3, 1.4],
+            [3, 1, 3, 1.6],
+            [4, 1, 4, 1.8]
         ]);
         payload
     }
@@ -17452,14 +17454,7 @@ mod tests {
         let cumulative: Vec<serde_json::Value> = dates
             .iter()
             .enumerate()
-            .map(|(index, date)| {
-                serde_json::json!({
-                    "date": date,
-                    "cumulative": index,
-                    "shipped": index % 3,
-                    "trend": index
-                })
-            })
+            .map(|(index, _date)| serde_json::json!([index, index % 3, index, index]))
             .collect();
         let shipped_calendar: Vec<serde_json::Value> = dates
             .iter()
@@ -17474,21 +17469,17 @@ mod tests {
         let live_backlog: Vec<serde_json::Value> = dates
             .iter()
             .enumerate()
-            .map(|(index, date)| serde_json::json!({"date": date, "live": index % 5}))
+            .map(|(index, _date)| serde_json::json!([index, index % 5]))
             .collect();
         let mean_age: Vec<serde_json::Value> = dates
             .iter()
             .enumerate()
-            .map(|(index, date)| {
-                serde_json::json!({"date": date, "avg_age": index % 7, "n": index % 4})
-            })
+            .map(|(index, _date)| serde_json::json!([index, index % 7, index % 4]))
             .collect();
         let cycle: Vec<serde_json::Value> = dates
             .iter()
             .enumerate()
-            .map(|(index, date)| {
-                serde_json::json!({"date": date, "avg_cycle": index % 9, "trend": index % 5, "n": index % 3})
-            })
+            .map(|(index, _date)| serde_json::json!([index, index % 9, index % 5, index % 3]))
             .collect();
         let weekly: Vec<serde_json::Value> = dates
             .iter()
@@ -17501,17 +17492,11 @@ mod tests {
         let staleness: Vec<serde_json::Value> = dates
             .iter()
             .enumerate()
-            .map(|(index, date)| {
-                serde_json::json!({
-                    "date": date,
-                    "over_30": index % 3,
-                    "over_90": index % 2,
-                    "over_180": index % 4
-                })
-            })
+            .map(|(index, _date)| serde_json::json!([index, index % 3, index % 2, index % 4]))
             .collect();
         serde_json::json!({
             "counts": {"shipped_events": 3000, "created_events": 3000, "deferred": 1},
+            "days": dates,
             "weekly": weekly,
             "cumulative": cumulative,
             "shipped_calendar": shipped_calendar,
@@ -18022,13 +18007,13 @@ mod tests {
     var parts = text.split("-").map(Number);
     return months[parts[1] - 1] + " " + parts[2] + ", " + parts[0];
   }
-  var days = rows.map(function (row) { return dayOf(row.date); });
+  var days = rows.map(function (row) { return dayOf(payload.days[row[0]]); });
   var xs = days.map(function (day) {
     return 44 + ((day - days[0]) / (days[days.length - 1] - days[0])) * (984 - 44);
   });
   function expectedText(index) {
     var row = rows[index];
-    return label(row.date) + " · cumulative " + row.cumulative + " · shipped " + row.shipped;
+    return label(payload.days[row[0]]) + " · cumulative " + row[2] + " · shipped " + row[1];
   }
   function reference(px) {
     var best = 0;
@@ -18090,11 +18075,10 @@ mod tests {
     #[test]
     fn browser_line_trend_never_draws_below_the_zero_axis() {
         let mut payload = fixture_payload();
-        payload["cumulative"] = serde_json::json!([
-            {"date": "2026-01-05", "cumulative": 0, "shipped": 0, "trend": -2.0},
-            {"date": "2026-01-06", "cumulative": 0, "shipped": 0, "trend": -1.0},
-            {"date": "2026-01-07", "cumulative": 0, "shipped": 0, "trend": -0.5}
-        ]);
+        payload["days"] =
+            serde_json::json!(["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-12"]);
+        payload["cumulative"] =
+            serde_json::json!([[0, 0, 0, -2.0], [1, 0, 0, -1.0], [2, 0, 0, -0.5]]);
         let payload_text = payload.to_string();
         let config = browser_config(
             false,
@@ -18170,6 +18154,46 @@ mod tests {
         assert_eq!(
             counts[1], counts[0],
             "the count does not grow with the rows"
+        );
+    }
+
+    /// Covers: the `backlog` and `age` cards draw their dashed trend line when
+    /// their rows carry a trend, the way `cumulative` and `cycle` do, so a
+    /// positional trend read cannot silently drop it on the two series the
+    /// unchanged snapshot fixture gives no trend.
+    #[test]
+    fn browser_backlog_and_age_draw_the_trend_line() {
+        let mut payload = fixture_payload();
+        payload["days"] = serde_json::json!(["2026-01-05", "2026-01-06", "2026-01-07"]);
+        payload["live_backlog"] = serde_json::json!([[0, 1, 1.0], [1, 2, 1.5], [2, 3, 2.0]]);
+        payload["mean_age"] = serde_json::json!([[0, 1, 1.0, 1], [1, 2, 1.5, 2], [2, 3, 2.0, 3]]);
+        let payload_text = payload.to_string();
+        let config = browser_config(
+            false,
+            false,
+            Some(&payload_text),
+            serde_json::json!("#123456"),
+        );
+        let result = run_browser(
+            &config,
+            r#"(function () {
+  var env = globalThis.__env;
+  function hasTrend(name) {
+    var svg = env.cards[name].querySelector("svg");
+    return svg.children.some(function (node) {
+      return node.name === "path" && node.attrs["stroke-dasharray"] === "6 5";
+    });
+  }
+  return JSON.stringify({ backlog: hasTrend("backlog"), age: hasTrend("age") });
+})()"#,
+        );
+        assert_eq!(
+            result["backlog"], true,
+            "the backlog card draws its dashed trend line"
+        );
+        assert_eq!(
+            result["age"], true,
+            "the age card draws its dashed trend line"
         );
     }
 
@@ -18339,19 +18363,18 @@ mod tests {
         let mut year = start.0;
         let mut month = start.1;
         let mut rows = Vec::new();
+        let mut days = Vec::new();
         for index in 0..months {
-            rows.push(serde_json::json!({
-                "date": format!("{year:04}-{month:02}-01"),
-                "cumulative": index,
-                "shipped": 1,
-                "trend": index
-            }));
+            days.push(format!("{year:04}-{month:02}-01"));
+            rows.push(serde_json::json!([index, 1, index, index]));
             month += 1;
             if month > 12 {
                 month = 1;
                 year += 1;
             }
         }
+        payload["days"] =
+            serde_json::Value::Array(days.into_iter().map(serde_json::Value::String).collect());
         payload["cumulative"] = serde_json::Value::Array(rows);
         payload
     }
@@ -18983,10 +19006,8 @@ mod tests {
         // Two rows, so the card draws a line and prints its subtitle rather
         // than the one-day "Not enough days yet" message.
         let mut payload = fixture_payload();
-        payload["mean_age"] = serde_json::json!([
-            {"date": "2026-01-05", "avg_age": 2, "n": 1},
-            {"date": "2026-01-06", "avg_age": 3, "n": 1}
-        ]);
+        payload["days"] = serde_json::json!(["2026-01-05", "2026-01-06", "2026-01-12"]);
+        payload["mean_age"] = serde_json::json!([[0, 2, 1], [1, 3, 1]]);
         let payload_text = payload.to_string();
         let config = browser_config(
             false,
@@ -19081,10 +19102,7 @@ mod tests {
     #[test]
     fn browser_staleness_card_says_when_nothing_is_stale() {
         let mut payload = fixture_payload();
-        payload["staleness"] = serde_json::json!([
-            {"date": "2026-01-05", "over_30": 0, "over_90": 0, "over_180": 0},
-            {"date": "2026-01-12", "over_30": 0, "over_90": 0, "over_180": 0}
-        ]);
+        payload["staleness"] = serde_json::json!([[0, 0, 0, 0], [1, 0, 0, 0]]);
         let payload_text = payload.to_string();
         let config = browser_config(
             false,

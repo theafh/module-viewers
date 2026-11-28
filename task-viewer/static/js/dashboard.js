@@ -504,7 +504,7 @@
     yTicks("weekly", svg, 0, maxTotal, y, frame.left, muted);
   }
 
-  function drawLine(name, rows, colorName, yOf, tipText, subtitle) {
+  function drawLine(name, rows, colorName, yOf, tipText, subtitle, trendOf) {
     var root = card(name);
     var svg = root.querySelector('svg[role="group"]');
     // A lone row has no line to draw, so the card says why instead of leaving
@@ -520,10 +520,10 @@
     var grid = cssVar("--chart-grid");
     var muted = cssVar("--chart-muted");
     var frame = frameOf(svg, { top: 16, right: 16, bottom: 32, left: 44 });
-    var dates = rows.map(function (row) { return parseDay(row.date); });
+    var dates = rows.map(function (row) { return parseDay(payload.days[row[0]]); });
     var maxY = 1;
     rows.forEach(function (row) {
-      maxY = Math.max(maxY, yOf(row), row.trend || 0);
+      maxY = Math.max(maxY, yOf(row), trendOf(row) || 0);
     });
     var x = scale(dates[0].getTime(), dates[dates.length - 1].getTime(), frame.left, frame.right);
     var y = scale(0, maxY, frame.bottom, frame.top);
@@ -558,11 +558,11 @@
         cx: xs[0], cy: y(yOf(rows[0])), r: "4", fill: color
       }), { fill: colorName });
     }
-    if (rows[0].trend !== undefined) {
+    if (trendOf(rows[0]) !== undefined) {
       // The y scale puts zero on `frame.bottom`, so a negative least-squares
       // value would draw below the zero axis. Clamp each trend point at zero
       // rather than widening the domain downward.
-      var trend = pathFor(function (row) { return Math.max(0, row.trend); });
+      var trend = pathFor(function (row) { return Math.max(0, trendOf(row)); });
       mark(name, el(svg, "path", {
         d: trend, fill: "none", stroke: color, "stroke-width": "1.5",
         "stroke-dasharray": "6 5", opacity: "0.55"
@@ -621,9 +621,9 @@
     var svg = root.querySelector('svg[role="group"]');
     var rows = payload.staleness || [];
     var all = [
-      { key: "over_30", color: "--chart-create", label: "30+ days" },
-      { key: "over_90", color: "--chart-age", label: "90+ days" },
-      { key: "over_180", color: "--chart-defer", label: "180+ days" }
+      { slot: 1, color: "--chart-create", label: "30+ days" },
+      { slot: 2, color: "--chart-age", label: "90+ days" },
+      { slot: 3, color: "--chart-defer", label: "180+ days" }
     ];
     if (!rows.length) {
       summary("staleness", "No live tasks yet");
@@ -636,7 +636,7 @@
     // visible lines costs no extra theme reads.
     var colors = all.map(function (entry) { return cssVar(entry.color); });
     var series = all.filter(function (entry) {
-      return rows.some(function (row) { return row[entry.key] > 0; });
+      return rows.some(function (row) { return row[entry.slot] > 0; });
     });
     if (!series.length) {
       summary("staleness", "No live task is 30 or more days stale");
@@ -647,7 +647,7 @@
     summary(
       "staleness",
       series.map(function (entry) {
-        return fmt(last[entry.key]) + " " + entry.label;
+        return fmt(last[entry.slot]) + " " + entry.label;
       }).join(" · ") + " · live tasks by days since last edit"
     );
     clear(svg);
@@ -694,10 +694,10 @@
       });
       legendY += 18;
     });
-    var dates = rows.map(function (row) { return parseDay(row.date); });
+    var dates = rows.map(function (row) { return parseDay(payload.days[row[0]]); });
     var maxY = 1;
     series.forEach(function (entry) {
-      rows.forEach(function (row) { maxY = Math.max(maxY, row[entry.key]); });
+      rows.forEach(function (row) { maxY = Math.max(maxY, row[entry.slot]); });
     });
     var x = scale(dates[0].getTime(), dates[dates.length - 1].getTime(), frame.left, frame.right);
     var y = scale(0, maxY, frame.bottom, frame.top);
@@ -715,14 +715,14 @@
     series.forEach(function (entry) {
       var index = all.indexOf(entry);
       var line = rows.map(function (row, position) {
-        return (position === 0 ? "M" : "L") + xs[position] + " " + y(row[entry.key]);
+        return (position === 0 ? "M" : "L") + xs[position] + " " + y(row[entry.slot]);
       }).join(" ");
       mark("staleness", el(svg, "path", {
         d: line, fill: "none", stroke: colors[index], "stroke-width": "2"
       }), { stroke: entry.color });
       if (rows.length === 1) {
         mark("staleness", el(svg, "circle", {
-          cx: xs[0], cy: y(rows[0][entry.key]), r: "4", fill: colors[index]
+          cx: xs[0], cy: y(rows[0][entry.slot]), r: "4", fill: colors[index]
         }), { fill: entry.color });
       }
     });
@@ -730,7 +730,7 @@
     var tip = tipFor(root.querySelector(".chart-frame"));
     function tipText(row, date) {
       return dateLabel(date) + series.map(function (entry) {
-        return " · " + entry.label + " " + fmt(row[entry.key]);
+        return " · " + entry.label + " " + fmt(row[entry.slot]);
       }).join("");
     }
     var overlay = el(svg, "rect", {
@@ -1270,9 +1270,10 @@
         "cumulative",
         payload.cumulative,
         "--chart-ship",
-        function (row) { return row.cumulative; },
-        function (row, date) { return dateLabel(date) + " · cumulative " + fmt(row.cumulative) + " · shipped " + fmt(row.shipped); },
-        "Running total · dashed line is the linear trend"
+        function (row) { return row[2]; },
+        function (row, date) { return dateLabel(date) + " · cumulative " + fmt(row[2]) + " · shipped " + fmt(row[1]); },
+        "Running total · dashed line is the linear trend",
+        function (row) { return row[3]; }
       );
     });
     renderCard("shipped-calendar", function () {
@@ -1286,9 +1287,10 @@
         "backlog",
         payload.live_backlog,
         "--chart-create",
-        function (row) { return row.live; },
-        function (row, date) { return dateLabel(date) + " · live " + fmt(row.live); },
-        "Tasks that exist and are not yet shipped or deferred"
+        function (row) { return row[1]; },
+        function (row, date) { return dateLabel(date) + " · live " + fmt(row[1]); },
+        "Tasks that exist and are not yet shipped or deferred",
+        function (row) { return row.length > 2 ? row[2] : undefined; }
       );
     });
     renderCard("age", function () {
@@ -1296,9 +1298,10 @@
         "age",
         payload.mean_age,
         "--chart-age",
-        function (row) { return row.avg_age; },
-        function (row, date) { return dateLabel(date) + " · mean age " + fmt(row.avg_age) + (row.avg_age === 1 ? " day · " : " days · ") + fmt(row.n) + (row.n === 1 ? " task" : " tasks"); },
-        "Mean age in days of the unfinished backlog · deferred tasks age until their leave day"
+        function (row) { return row[1]; },
+        function (row, date) { return dateLabel(date) + " · mean age " + fmt(row[1]) + (row[1] === 1 ? " day · " : " days · ") + fmt(row[row.length - 1]) + (row[row.length - 1] === 1 ? " task" : " tasks"); },
+        "Mean age in days of the unfinished backlog · deferred tasks age until their leave day",
+        function (row) { return row.length > 3 ? row[2] : undefined; }
       );
     });
     renderCard("cycle", function () {
@@ -1306,9 +1309,10 @@
         "cycle",
         payload.cycle,
         "--chart-cycle",
-        function (row) { return row.avg_cycle; },
-        function (row, date) { return dateLabel(date) + " · mean cycle " + fmt(row.avg_cycle) + (row.avg_cycle === 1 ? " day · " : " days · ") + fmt(row.n) + (row.n === 1 ? " task" : " tasks"); },
-        "Mean days from created to shipped · finished tasks only"
+        function (row) { return row[1]; },
+        function (row, date) { return dateLabel(date) + " · mean cycle " + fmt(row[1]) + (row[1] === 1 ? " day · " : " days · ") + fmt(row[row.length - 1]) + (row[row.length - 1] === 1 ? " task" : " tasks"); },
+        "Mean days from created to shipped · finished tasks only",
+        function (row) { return row[2]; }
       );
     });
     renderCard("staleness", drawStaleness);
