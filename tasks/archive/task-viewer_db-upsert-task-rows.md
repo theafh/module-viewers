@@ -2,8 +2,8 @@
 description: "Upsert a repository's task rows and delete only the paths that disappeared, instead of deleting and reinserting the whole set."
 scope: task-viewer
 created: 2026-11-26T13:14:16Z
-updated: 2026-11-28T21:09:00Z
-status: implemented
+updated: 2026-11-28T21:20:51Z
+status: finished
 implemented-by: "Andreas Hoffmann"
 design-extended: true
 reported-by: "Andreas Hoffmann"
