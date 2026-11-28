@@ -555,8 +555,15 @@ fn task_viewer_finishes_an_in_flight_store_and_rolls_back_one_held_past_the_grac
         "the in-flight store's rows are in the child's database after it exits"
     );
 
-    // Run two: the store pause runs past the grace, so the process exits with
-    // its transaction open and the delete inside it rolls back.
+    // Run two stores a changed batch, so the store writes and reaches its
+    // pause; a byte-identical batch would skip the hook and never pause. The
+    // pause then runs past the grace, so the process exits with its transaction
+    // open and its writes roll back.
+    std::fs::write(
+        folder.join("tasks/scope_live.md"),
+        "---\ncreated: 2026-05-01T10:00:00\nupdated: 2026-05-02T10:00:00\nstatus: open\n---\n\n# Live\n\nChanged.\n",
+    )
+    .expect("a differing task file");
     let mut past = Server::start(&scratch, "past", &db, Some(6_000));
     trigger_update(past.port);
     let marker = past.marker().expect("the past-grace run pauses its store");

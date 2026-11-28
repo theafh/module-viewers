@@ -7,7 +7,7 @@ use sqlx::{
         SqliteSynchronous,
     },
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -18,10 +18,12 @@ use std::time::Duration;
 use crate::harvest::{ParsedTask, PriorTask};
 use crate::warn_once;
 
-/// A hook `replace_tasks` awaits between its delete and its inserts, inside the
-/// open write transaction. Production installs one that resolves at once; a
-/// test installs one that holds the transaction past the busy timeout so a
-/// concurrent Remove has to wait on the scan lock rather than the write lock.
+/// A hook `replace_tasks` awaits inside the open write transaction, after the
+/// first statement that writes the batch, when the batch writes anything.
+/// Production installs one that resolves at once; a test installs one that
+/// holds the transaction past the busy timeout so a concurrent Remove has to
+/// wait on the scan lock rather than the write lock. A batch with nothing to
+/// write invokes no hook.
 pub type StoreHookFn = dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 /// The version-1 baseline schema. `init` applies it only to a database whose
@@ -217,6 +219,11 @@ struct TaskRow {
 /// 4,500 bind variables, well under SQLite's 32,766 limit, while a large
 /// repository still stores in a handful of statements instead of one per task.
 const INSERT_CHUNK_ROWS: usize = 500;
+
+/// The absent paths one `DELETE ... IN (...)` statement carries. One bind per
+/// path plus the repository id keeps a chunk well under SQLite's 999-variable
+/// default limit, so a large removal still deletes in a handful of statements.
+const DELETE_CHUNK_PATHS: usize = 500;
 
 /// Turn the configured `TASK_VIEWER_DB` value into a database path. An unset
 /// value falls back to `~/.task-viewer`; an empty value is rejected. The value
@@ -937,22 +944,66 @@ pub async fn update_repository_path(
     Ok(result.rows_affected())
 }
 
+/// Store one repository's parsed rows: upsert the rows whose bytes or leave day
+/// changed, insert the new paths, delete the paths the batch no longer holds,
+/// and leave an unchanged row's `task_id` and columns untouched. The prior
+/// snapshot `load_prior_tasks` returns for the same repository decides which
+/// rows are unchanged: a row is skipped only when its stored and fresh
+/// `content_hash` are both `Some` and equal and its `leave_date` also matches,
+/// because the hash covers the file bytes while `leave_date`, and a finished
+/// row's `ship_date`, come from git history.
+///
+/// The transaction opens with `BEGIN IMMEDIATE`, so the write lock is held
+/// before the stored-path read and the batch write share one snapshot. A
+/// deferred begin would promote a read snapshot instead, and in WAL mode a
+/// second process committing in between makes SQLite fail that promotion with
+/// `SQLITE_BUSY_SNAPSHOT`, which the busy timeout cannot recover.
+///
+/// The hook runs after the first statement that writes the batch, inside the
+/// open transaction, so a test can hold the write lock while it drives a
+/// concurrent Remove. A batch with nothing to write invokes no hook and still
+/// stamps the scan.
 pub async fn replace_tasks(
     pool: &Pool<Sqlite>,
     repository_id: i64,
     tasks: &[ParsedTask],
+    prior: &[PriorTask],
     history_key: Option<&str>,
     store_hook: &StoreHookFn,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM tasks WHERE repository_id = ?")
-        .bind(repository_id)
-        .execute(&mut *tx)
-        .await?;
-    // The delete has taken SQLite's write lock; the hook runs here so a test can
-    // hold that lock while it drives a concurrent Remove.
-    store_hook().await;
-    for chunk in tasks.chunks(INSERT_CHUNK_ROWS) {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The stored paths the delete differences against come from the database
+    // inside this transaction rather than from the prior snapshot, because a
+    // failed prior read reaches the store as an empty slice; an empty
+    // difference would delete nothing and leave a removed path's stale row.
+    let stored_paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM tasks WHERE repository_id = ?")
+            .bind(repository_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    let prior_by_path: HashMap<&str, &PriorTask> =
+        prior.iter().map(|row| (row.path.as_str(), row)).collect();
+    let rows: Vec<&ParsedTask> = tasks
+        .iter()
+        .filter(|task| {
+            let Some(stored) = prior_by_path.get(task.path.as_str()) else {
+                return true;
+            };
+            let (Some(fresh), Some(held)) =
+                (task.content_hash.as_deref(), stored.content_hash.as_deref())
+            else {
+                return true;
+            };
+            fresh != held || stored.leave_date != task.leave_date
+        })
+        .collect();
+
+    let mut hooked = false;
+    #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
+    for (_chunk_index, chunk) in rows.chunks(INSERT_CHUNK_ROWS).enumerate() {
+        #[cfg(test)]
+        test_store_failure::fail_before_chunk(_chunk_index)?;
         let mut insert = QueryBuilder::<Sqlite>::new(
             "INSERT INTO tasks
                 (repository_id, path, scope, kind, created, updated, ship_date, leave_date, content_hash) ",
@@ -968,7 +1019,46 @@ pub async fn replace_tasks(
                 .push_bind(task.leave_date.map(crate::dates::format_date))
                 .push_bind(task.content_hash.as_deref());
         });
+        insert.push(
+            " ON CONFLICT(repository_id, path) DO UPDATE SET
+                scope = excluded.scope,
+                kind = excluded.kind,
+                created = excluded.created,
+                updated = excluded.updated,
+                ship_date = excluded.ship_date,
+                leave_date = excluded.leave_date,
+                content_hash = excluded.content_hash",
+        );
         insert.build().execute(&mut *tx).await?;
+        // The first batch write has run; the hook runs here so a test can hold
+        // the write lock while it drives a concurrent Remove.
+        if !hooked {
+            store_hook().await;
+            hooked = true;
+        }
+    }
+
+    // The delete runs only when the batch dropped a path, so an unchanged batch
+    // issues no write of its own for the hook to follow.
+    let batch_paths: HashSet<&str> = tasks.iter().map(|task| task.path.as_str()).collect();
+    let absent: Vec<&String> = stored_paths
+        .iter()
+        .filter(|path| !batch_paths.contains(path.as_str()))
+        .collect();
+    for chunk in absent.chunks(DELETE_CHUNK_PATHS) {
+        let mut delete = QueryBuilder::<Sqlite>::new("DELETE FROM tasks WHERE repository_id = ");
+        delete.push_bind(repository_id);
+        delete.push(" AND path IN (");
+        let mut separated = delete.separated(", ");
+        for path in chunk {
+            separated.push_bind(path.as_str());
+        }
+        separated.push_unseparated(")");
+        delete.build().execute(&mut *tx).await?;
+        if !hooked {
+            store_hook().await;
+            hooked = true;
+        }
     }
     // A success stamps the scan and records the outcome, and leaves the stored
     // error and its time in place, so a recovered repository still shows what
@@ -1477,6 +1567,41 @@ pub(crate) mod test_migration {
                 false
             }
         })
+    }
+}
+
+/// A thread-local seam beside `test_migration` that makes the next store fail
+/// just before one upsert chunk runs, so a test can prove that the rows an
+/// earlier chunk landed inside the open transaction are rolled back with the
+/// rest. It lives on the test thread, so a parallel test never sees the armed
+/// chunk.
+#[cfg(test)]
+pub(crate) mod test_store_failure {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_AT_CHUNK: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn fail_at_chunk(index: usize) {
+        FAIL_AT_CHUNK.with(|slot| slot.set(Some(index)));
+    }
+
+    /// Consume the flag, so one armed seam fails exactly one chunk, and only the
+    /// chunk that reaches the armed index.
+    pub fn fail_before_chunk(index: usize) -> anyhow::Result<()> {
+        let armed = FAIL_AT_CHUNK.with(|slot| {
+            if slot.get() == Some(index) {
+                slot.set(None);
+                true
+            } else {
+                false
+            }
+        });
+        if armed {
+            anyhow::bail!("the test store seam failed before upsert chunk {index}");
+        }
+        Ok(())
     }
 }
 
@@ -2405,6 +2530,7 @@ mod tests {
             &pool,
             1,
             &[task()],
+            &[],
             Some("history-v1:0123456789abcdef"),
             immediate_hook().as_ref(),
         )
@@ -2436,7 +2562,7 @@ mod tests {
         assert_eq!(failed[0].last_outcome.as_deref(), Some("error"));
         assert!(failed[0].failing());
 
-        replace_tasks(&pool, id, &[task()], None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &[task()], &[], None, immediate_hook().as_ref())
             .await
             .expect("successful store");
         let recovered = list_repositories(&pool).await.expect("list");
@@ -2473,7 +2599,7 @@ mod tests {
         let id = insert_repository(&pool, "ai-modules", "/tmp/ai-modules")
             .await
             .expect("insert");
-        replace_tasks(&pool, id, &[task()], None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &[task()], &[], None, immediate_hook().as_ref())
             .await
             .expect("successful store");
         let succeeded = list_repositories(&pool).await.expect("list");
@@ -3539,7 +3665,7 @@ mod tests {
             .await
             .expect("insert");
         let tasks = vec![task()];
-        replace_tasks(&pool, id, &tasks, None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &tasks, &[], None, immediate_hook().as_ref())
             .await
             .expect("replace");
         let prior = load_prior_tasks(&pool, id).await.expect("prior");
@@ -3631,7 +3757,7 @@ mod tests {
                 None,
             ),
         ];
-        replace_tasks(&pool, busy, &rows, None, immediate_hook().as_ref())
+        replace_tasks(&pool, busy, &rows, &[], None, immediate_hook().as_ref())
             .await
             .expect("replace");
 
@@ -3664,7 +3790,7 @@ mod tests {
         let id = super::insert_repository(&pool, "moved", "/tmp/old")
             .await
             .expect("insert");
-        replace_tasks(&pool, id, &[task()], None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &[task()], &[], None, immediate_hook().as_ref())
             .await
             .expect("replace");
 
@@ -3751,7 +3877,7 @@ mod tests {
             .expect("insert");
         let mut row = task();
         row.updated = date(2026, 6, 15);
-        replace_tasks(&pool, id, &[row], None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &[row], &[], None, immediate_hook().as_ref())
             .await
             .expect("replace");
         let loaded = load_tasks(&pool, None).await.expect("load");
@@ -4465,7 +4591,7 @@ mod tests {
         let id = super::insert_repository(&pool, "repo", &repo.display().to_string())
             .await
             .expect("insert");
-        replace_tasks(&pool, id, &parsed, None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &parsed, &[], None, immediate_hook().as_ref())
             .await
             .expect("store");
 
@@ -4526,7 +4652,7 @@ mod tests {
             .expect("insert");
         let mut uncached = task();
         uncached.content_hash = None;
-        replace_tasks(&pool, id, &[uncached], None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &[uncached], &[], None, immediate_hook().as_ref())
             .await
             .expect("replace");
         let prior = load_prior_tasks(&pool, id).await.expect("prior");
@@ -4541,8 +4667,8 @@ mod tests {
         remove_scratch(&path);
     }
 
-    /// The store hook runs inside the open write transaction, after the delete
-    /// that takes SQLite's write lock, so a concurrent write waits on it.
+    /// The store hook runs inside the open write transaction, after the batch's
+    /// first write, so a concurrent write waits on it.
     #[tokio::test(flavor = "current_thread")]
     async fn db_replace_awaits_the_store_hook_inside_the_write_transaction() {
         let path = temp_database();
@@ -4580,7 +4706,7 @@ mod tests {
         let store = tokio::spawn({
             let pool = pool.clone();
             let hook = Arc::clone(&hook);
-            async move { replace_tasks(&pool, id, &[task()], None, hook.as_ref()).await }
+            async move { replace_tasks(&pool, id, &[task()], &[], None, hook.as_ref()).await }
         });
         tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
             .await
@@ -4593,7 +4719,7 @@ mod tests {
             .await;
         assert!(
             blocked.is_err(),
-            "the delete before the hook still holds the write lock"
+            "the first write before the hook still holds the write lock"
         );
 
         release_tx.send(()).expect("release the store");
@@ -4628,7 +4754,7 @@ mod tests {
             .collect();
 
         captured_statements().lock().expect("statement log").clear();
-        replace_tasks(&pool, id, &tasks, None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &tasks, &[], None, immediate_hook().as_ref())
             .await
             .expect("replace");
         let loaded = load_tasks(&pool, Some(id)).await.expect("load");
@@ -4666,8 +4792,9 @@ mod tests {
         remove_scratch(&path);
     }
 
-    /// Covers: a failed insert rolls the transaction back, so the rows the
-    /// delete removed come back and none of the earlier inserted chunk stays.
+    /// Covers: a failed upsert chunk rolls the transaction back, so the rows the
+    /// first chunk landed inside the open transaction come back out and the
+    /// repository's prior rows survive exactly as they stood.
     #[tokio::test(flavor = "current_thread")]
     async fn db_failed_insert_rolls_back_and_keeps_the_earlier_rows() {
         let path = temp_database();
@@ -4681,23 +4808,30 @@ mod tests {
             with_path("tasks/keep_two.md"),
             with_path("tasks/keep_three.md"),
         ];
-        replace_tasks(&pool, id, &original, None, immediate_hook().as_ref())
+        replace_tasks(&pool, id, &original, &[], None, immediate_hook().as_ref())
             .await
             .expect("seed");
 
-        // The first chunk of 500 inserts, then the second chunk repeats a path
-        // from it, so `UNIQUE (repository_id, path)` fails after earlier rows
-        // already landed inside the transaction.
-        let mut replacement: Vec<ParsedTask> = (0..super::INSERT_CHUNK_ROWS)
+        // Two full chunks, and the seam fails just before the second one runs,
+        // so the first chunk's rows have already landed inside the open
+        // transaction when the failure rolls the whole store back.
+        let replacement: Vec<ParsedTask> = (0..super::INSERT_CHUNK_ROWS * 2)
             .map(|index| with_path(&format!("tasks/bulk_{index:04}.md")))
             .collect();
-        replacement.push(with_path("tasks/bulk_0000.md"));
-        let error = replace_tasks(&pool, id, &replacement, None, immediate_hook().as_ref())
-            .await
-            .expect_err("a repeated path fails the insert");
+        super::test_store_failure::fail_at_chunk(1);
+        let error = replace_tasks(
+            &pool,
+            id,
+            &replacement,
+            &[],
+            None,
+            immediate_hook().as_ref(),
+        )
+        .await
+        .expect_err("the armed seam fails the second upsert chunk");
         assert!(
-            format!("{error:#}").contains("UNIQUE"),
-            "the failure is the unique constraint: {error:#}"
+            format!("{error:#}").contains("test store seam"),
+            "the failure is the store seam: {error:#}"
         );
 
         let stored = load_prior_tasks(&pool, id).await.expect("stored rows");
@@ -4710,13 +4844,300 @@ mod tests {
                 "tasks/keep_three.md",
                 "tasks/keep_two.md"
             ],
-            "the rollback restores the rows the delete removed"
+            "the rollback restores the rows the first chunk's insert replaced"
         );
         assert!(
             stored
                 .iter()
                 .all(|task| !task.path.starts_with("tasks/bulk_")),
-            "no chunk inserted before the failure survives"
+            "the rows the first chunk landed are rolled back with the failure"
+        );
+
+        pool.close().await;
+        remove_scratch(&path);
+    }
+
+    /// A one-connection pool over `path`, so `SELECT total_changes()` reads the
+    /// connection a store ran on.
+    async fn one_connection_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .foreign_keys(true)
+                    .busy_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect("one-connection pool")
+    }
+
+    /// One stored task row, in the order `stored_task_rows` returns it.
+    type StoredRow = (String, i64, String, String, Option<String>, Option<String>);
+
+    async fn stored_task_rows(pool: &sqlx::SqlitePool, repository_id: i64) -> Vec<StoredRow> {
+        sqlx::query_as::<_, StoredRow>(
+            "SELECT path, task_id, kind, updated, leave_date, content_hash
+             FROM tasks WHERE repository_id = ? ORDER BY path",
+        )
+        .bind(repository_id)
+        .fetch_all(pool)
+        .await
+        .expect("stored task rows")
+    }
+
+    async fn total_changes(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(pool)
+            .await
+            .expect("total changes")
+    }
+
+    /// Covers: a store writes only the rows that changed, keeps an unchanged
+    /// row's `task_id`, inserts new paths, deletes the paths the batch no
+    /// longer holds even from an empty prior snapshot, still writes a row whose
+    /// stored and fresh hashes are both `None`, writes a row whose hash matches
+    /// but whose leave day moved, and leaves an unchanged batch with no task-row
+    /// write and no hook call.
+    #[tokio::test(flavor = "current_thread")]
+    async fn db_store_upserts_only_changed_rows() {
+        let path = temp_database();
+        test_db::set(path.clone());
+        let schema = init().await.expect("init");
+        schema.close().await;
+        let pool = one_connection_pool(&path).await;
+        let id = super::insert_repository(&pool, "ai-modules", "/tmp/ai-modules")
+            .await
+            .expect("insert");
+
+        let keep = parsed(
+            "tasks/keep.md",
+            "scope",
+            TaskKind::Finished,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            Some(date(2026, 5, 2)),
+            Some(date(2026, 5, 2)),
+            Some("hash_keep"),
+        );
+        let changed = parsed(
+            "tasks/changed.md",
+            "scope",
+            TaskKind::Finished,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            Some(date(2026, 5, 2)),
+            Some(date(2026, 5, 2)),
+            Some("hash_one"),
+        );
+        let both_none = parsed(
+            "tasks/both_none.md",
+            "scope",
+            TaskKind::Finished,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            Some(date(2026, 5, 2)),
+            Some(date(2026, 5, 2)),
+            None,
+        );
+        let leave_moved = parsed(
+            "tasks/leave_moved.md",
+            "scope",
+            TaskKind::Finished,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            Some(date(2026, 5, 2)),
+            Some(date(2026, 5, 2)),
+            Some("hash_leave"),
+        );
+        let removed = parsed(
+            "tasks/removed.md",
+            "scope",
+            TaskKind::Live,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            None,
+            None,
+            Some("hash_removed"),
+        );
+        let seeded = vec![
+            keep.clone(),
+            changed.clone(),
+            leave_moved.clone(),
+            removed.clone(),
+        ];
+        replace_tasks(&pool, id, &seeded, &[], None, immediate_hook().as_ref())
+            .await
+            .expect("seed");
+        let seeded_rows = stored_task_rows(&pool, id).await;
+
+        // An unchanged batch writes no task row and invokes no store hook: the
+        // connection's change count rises only by the scan stamp's single row.
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook: Arc<StoreHookFn> = {
+            let hook_calls = Arc::clone(&hook_calls);
+            Arc::new(move || {
+                hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(ready(()))
+            })
+        };
+        let prior = load_prior_tasks(&pool, id).await.expect("prior");
+        let changes_before = total_changes(&pool).await;
+        replace_tasks(&pool, id, &seeded, &prior, None, hook.as_ref())
+            .await
+            .expect("unchanged store");
+        let changes_after = total_changes(&pool).await;
+        assert_eq!(
+            changes_after - changes_before,
+            1,
+            "an unchanged batch writes only the scan stamp's row"
+        );
+        assert_eq!(
+            hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an unchanged batch invokes no store hook"
+        );
+        assert_eq!(
+            stored_task_rows(&pool, id).await,
+            seeded_rows,
+            "an unchanged batch leaves every row as it stood"
+        );
+
+        // The archived fallback row arrives with a `None` hash, so its insert
+        // writes and the batch reaches the hook.
+        let with_both_none = vec![
+            keep.clone(),
+            changed.clone(),
+            both_none.clone(),
+            leave_moved.clone(),
+            removed.clone(),
+        ];
+        let prior = load_prior_tasks(&pool, id).await.expect("prior");
+        replace_tasks(&pool, id, &with_both_none, &prior, None, hook.as_ref())
+            .await
+            .expect("insert the fallback row");
+        assert_eq!(
+            hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a batch that writes invokes the hook"
+        );
+
+        // A changed row updates in place, a matching hash with a moved leave day
+        // is written, and a row whose hashes are both `None` is written too.
+        let changed_fresh = parsed(
+            "tasks/changed.md",
+            "scope",
+            TaskKind::Finished,
+            date(2026, 5, 1),
+            date(2026, 5, 3),
+            Some(date(2026, 5, 3)),
+            Some(date(2026, 5, 3)),
+            Some("hash_two"),
+        );
+        let both_none_fresh = parsed(
+            "tasks/both_none.md",
+            "scope",
+            TaskKind::Deferred,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            None,
+            Some(date(2026, 5, 2)),
+            None,
+        );
+        let leave_moved_fresh = parsed(
+            "tasks/leave_moved.md",
+            "scope",
+            TaskKind::Finished,
+            date(2026, 5, 1),
+            date(2026, 5, 2),
+            Some(date(2026, 6, 1)),
+            Some(date(2026, 6, 1)),
+            Some("hash_leave"),
+        );
+        let new = parsed(
+            "tasks/new.md",
+            "scope",
+            TaskKind::Live,
+            date(2026, 5, 4),
+            date(2026, 5, 4),
+            None,
+            None,
+            Some("hash_new"),
+        );
+        let fresh = vec![
+            keep.clone(),
+            changed_fresh,
+            both_none_fresh,
+            leave_moved_fresh,
+            new.clone(),
+        ];
+        let prior = load_prior_tasks(&pool, id).await.expect("prior");
+        replace_tasks(&pool, id, &fresh, &prior, None, hook.as_ref())
+            .await
+            .expect("changed store");
+        assert_eq!(
+            hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the changed batch invokes the hook once more"
+        );
+
+        let stored = stored_task_rows(&pool, id).await;
+        let by_path: std::collections::HashMap<&str, &StoredRow> =
+            stored.iter().map(|row| (row.0.as_str(), row)).collect();
+        let seeded_by_path: std::collections::HashMap<&str, &StoredRow> = seeded_rows
+            .iter()
+            .map(|row| (row.0.as_str(), row))
+            .collect();
+        assert_eq!(
+            by_path["tasks/keep.md"].1, seeded_by_path["tasks/keep.md"].1,
+            "an unchanged row keeps its task_id"
+        );
+        assert_eq!(
+            by_path["tasks/changed.md"].1, seeded_by_path["tasks/changed.md"].1,
+            "a changed row updates in place and keeps its task_id"
+        );
+        assert_eq!(
+            by_path["tasks/changed.md"].3, "2026-05-03",
+            "the changed row carries the batch's updated day"
+        );
+        assert_eq!(
+            by_path["tasks/changed.md"].5.as_deref(),
+            Some("hash_two"),
+            "the changed row carries the batch's content hash"
+        );
+        assert_eq!(
+            by_path["tasks/both_none.md"].2, "deferred",
+            "a row whose stored and fresh hashes are both None is still written"
+        );
+        assert_eq!(
+            by_path["tasks/leave_moved.md"].4.as_deref(),
+            Some("2026-06-01"),
+            "a row whose hash matches but whose leave day moved is written"
+        );
+        assert!(
+            !by_path.contains_key("tasks/removed.md"),
+            "a path absent from the batch is deleted"
+        );
+        assert!(
+            by_path.contains_key("tasks/new.md"),
+            "a new path is inserted"
+        );
+
+        // A failed prior read reaches the store as an empty snapshot, and the
+        // absent-path delete still removes every path the batch dropped.
+        replace_tasks(&pool, id, &[new], &[], None, immediate_hook().as_ref())
+            .await
+            .expect("empty-prior store");
+        let paths: Vec<String> = stored_task_rows(&pool, id)
+            .await
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["tasks/new.md".to_string()],
+            "the empty prior snapshot still deletes the absent paths"
         );
 
         pool.close().await;
@@ -4794,12 +5215,26 @@ mod tests {
                 Some("b2"),
             ),
         ];
-        replace_tasks(&pool, zeta, &zeta_tasks, None, immediate_hook().as_ref())
-            .await
-            .expect("zeta rows");
-        replace_tasks(&pool, alpha, &alpha_tasks, None, immediate_hook().as_ref())
-            .await
-            .expect("alpha rows");
+        replace_tasks(
+            &pool,
+            zeta,
+            &zeta_tasks,
+            &[],
+            None,
+            immediate_hook().as_ref(),
+        )
+        .await
+        .expect("zeta rows");
+        replace_tasks(
+            &pool,
+            alpha,
+            &alpha_tasks,
+            &[],
+            None,
+            immediate_hook().as_ref(),
+        )
+        .await
+        .expect("alpha rows");
 
         let loaded = load_tasks(&pool, None).await.expect("load");
         let observed: Vec<(&str, &str, TaskKind)> = loaded
@@ -4880,6 +5315,7 @@ mod tests {
             &pool,
             alpha_upper,
             &[row("tasks/b_two.md"), row("tasks/e_five.md")],
+            &[],
             None,
             immediate_hook().as_ref(),
         )
@@ -4889,6 +5325,7 @@ mod tests {
             &pool,
             alpha_lower,
             &[row("tasks/a_one.md"), row("tasks/d_four.md")],
+            &[],
             None,
             immediate_hook().as_ref(),
         )
@@ -4898,6 +5335,7 @@ mod tests {
             &pool,
             alpha_caps,
             &[row("tasks/c_three.md"), row("tasks/f_six.md")],
+            &[],
             None,
             immediate_hook().as_ref(),
         )

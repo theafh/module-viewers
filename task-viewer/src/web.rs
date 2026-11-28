@@ -3857,6 +3857,7 @@ async fn store_outcome(
                 pool,
                 repository_id,
                 &harvested.tasks,
+                prior,
                 harvested.history_key.as_deref(),
                 store_hook.as_ref(),
             )
@@ -4384,6 +4385,19 @@ mod tests {
             content_hash: Some("0123456789abcdef".to_string()),
             path_is_lossy: false,
         }
+    }
+
+    /// A harvest stub that returns one row per call with a fresh
+    /// `content_hash`, so a second store over the same path still writes and
+    /// reaches its hook. A constant row would be skipped as unchanged.
+    fn changing_harvest() -> Arc<super::HarvestFn> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        Arc::new(move |_: &Path, _: &[PriorTask], _: Option<&str>| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let mut task = parsed_task();
+            task.content_hash = Some(format!("hash_{call}"));
+            Ok(harvest::Harvested::from(vec![task]))
+        })
     }
 
     /// One parsed row with the values a scan-delta test varies, so the prior
@@ -4997,6 +5011,7 @@ mod tests {
             &state.pool,
             repository_id,
             &rows,
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -5103,6 +5118,7 @@ mod tests {
             &state.pool,
             fresh_id,
             &rows,
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -5148,6 +5164,7 @@ mod tests {
             &state.pool,
             id,
             &[parsed_task()],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -5188,6 +5205,7 @@ mod tests {
             &state.pool,
             repository_id,
             &[parsed_task()],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -5571,6 +5589,7 @@ mod tests {
             &state.pool,
             scanned_id,
             &[],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -5641,6 +5660,7 @@ mod tests {
             &state.pool,
             id,
             &rows,
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -5684,6 +5704,7 @@ mod tests {
             &state.pool,
             id,
             &[parsed_task()],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -6037,9 +6058,16 @@ mod tests {
         let failed = status_json(&state).await;
         assert_eq!(failed["failed_repositories"], serde_json::json!(1));
 
-        db::replace_tasks(&state.pool, id, &[], None, immediate_store_hook().as_ref())
-            .await
-            .expect("successful store");
+        db::replace_tasks(
+            &state.pool,
+            id,
+            &[],
+            &[],
+            None,
+            immediate_store_hook().as_ref(),
+        )
+        .await
+        .expect("successful store");
         let recovered = status_json(&state).await;
         assert_eq!(
             recovered["failed_repositories"],
@@ -6428,6 +6456,13 @@ mod tests {
 
         let moved = unique_temp_dir("relocate_concurrent_moved");
         std::fs::rename(&first, &moved).expect("move the first folder");
+        // The relocate re-harvests the moved folder; a differing task byte makes
+        // its batch write, so the store reaches the hook and parks there.
+        std::fs::write(
+            moved.join("tasks/scope_live.md"),
+            "---\ncreated: 2026-05-01T10:00:00\nupdated: 2026-05-02T10:00:00\nstatus: open\n---\n\n# Live\n\nMoved.\n",
+        )
+        .expect("a differing task file");
 
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<()>(8);
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -7124,6 +7159,7 @@ mod tests {
                 &pool,
                 id,
                 &[parsed_task()],
+                &[],
                 None,
                 immediate_store_hook().as_ref(),
             )
@@ -7414,9 +7450,7 @@ mod tests {
         db::insert_repository(&state.pool, "repo", &folder.to_string_lossy())
             .await
             .expect("insert");
-        state.harvest = Arc::new(|_: &Path, _: &[PriorTask], _: Option<&str>| {
-            Ok(harvest::Harvested::from(vec![parsed_task()]))
-        });
+        state.harvest = changing_harvest();
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -7547,9 +7581,7 @@ mod tests {
         db::insert_repository(&state.pool, "repo", &folder.to_string_lossy())
             .await
             .expect("insert");
-        state.harvest = Arc::new(|_: &Path, _: &[PriorTask], _: Option<&str>| {
-            Ok(harvest::Harvested::from(vec![parsed_task()]))
-        });
+        state.harvest = changing_harvest();
         let mut store = counting_store(None);
         state.store_hook = Arc::clone(&store.hook);
 
@@ -7759,9 +7791,13 @@ mod tests {
             .expect("insert");
 
         let (harvest_tx, mut harvest_rx) = tokio::sync::mpsc::channel::<()>(8);
+        let harvest_calls = Arc::new(AtomicUsize::new(0));
         state.harvest = Arc::new(move |_: &Path, _: &[PriorTask], _: Option<&str>| {
             let _ = harvest_tx.blocking_send(());
-            Ok(harvest::Harvested::from(vec![parsed_task()]))
+            let call = harvest_calls.fetch_add(1, Ordering::SeqCst);
+            let mut task = parsed_task();
+            task.content_hash = Some(format!("hash_{call}"));
+            Ok(harvest::Harvested::from(vec![task]))
         });
         let mut store = counting_store(None);
         state.store_hook = Arc::clone(&store.hook);
@@ -7809,9 +7845,7 @@ mod tests {
         db::insert_repository(&state.pool, "repo", &folder.to_string_lossy())
             .await
             .expect("insert");
-        state.harvest = Arc::new(|_: &Path, _: &[PriorTask], _: Option<&str>| {
-            Ok(harvest::Harvested::from(vec![parsed_task()]))
-        });
+        state.harvest = changing_harvest();
         let mut store = counting_store(None);
         state.store_hook = Arc::clone(&store.hook);
 
@@ -7848,9 +7882,7 @@ mod tests {
         db::insert_repository(&state.pool, "repo", &folder.to_string_lossy())
             .await
             .expect("insert");
-        state.harvest = Arc::new(|_: &Path, _: &[PriorTask], _: Option<&str>| {
-            Ok(harvest::Harvested::from(vec![parsed_task()]))
-        });
+        state.harvest = changing_harvest();
         // The follow-up's store is entry one and panics, so that run ends
         // without publishing a result.
         let mut store = counting_store(Some(1));
@@ -7987,9 +8019,16 @@ mod tests {
                 None,
             ),
         ];
-        db::replace_tasks(&pool, id, &prior, None, immediate_store_hook().as_ref())
-            .await
-            .expect("prior store");
+        db::replace_tasks(
+            &pool,
+            id,
+            &prior,
+            &[],
+            None,
+            immediate_store_hook().as_ref(),
+        )
+        .await
+        .expect("prior store");
 
         // The fresh harvest: the first task ships, which moves its file under
         // `archive/`, the second is unchanged, and a third path appears for the
@@ -8069,9 +8108,16 @@ mod tests {
                 Some(day(5, 2)),
             ),
         ];
-        db::replace_tasks(&pool, id, &prior, None, immediate_store_hook().as_ref())
-            .await
-            .expect("prior store");
+        db::replace_tasks(
+            &pool,
+            id,
+            &prior,
+            &[],
+            None,
+            immediate_store_hook().as_ref(),
+        )
+        .await
+        .expect("prior store");
 
         let fresh = vec![
             // Same path, same name, but a different task now lives there.
@@ -10274,6 +10320,7 @@ mod tests {
             &pool,
             id,
             &seeded,
+            &[],
             Some(shallow_key.as_str()),
             seed_hook.as_ref(),
         )
@@ -10359,6 +10406,7 @@ mod tests {
             &pool,
             id,
             &[parsed_task()],
+            &[],
             Some("history-v1:seed"),
             hook.as_ref(),
         )
@@ -11189,6 +11237,7 @@ mod tests {
             &state.pool,
             removed_id,
             &[parsed_task()],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -11294,6 +11343,7 @@ mod tests {
             &state.pool,
             id,
             &[parsed_task()],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -11332,6 +11382,7 @@ mod tests {
             &state.pool,
             id,
             &[parsed_task()],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -11714,6 +11765,7 @@ mod tests {
                     Some((2026, 5, 10)),
                 ),
             ],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -11740,6 +11792,7 @@ mod tests {
                     None,
                 ),
             ],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -12592,6 +12645,7 @@ mod tests {
                     Some((2026, 4, 1)),
                 ),
             ],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -12608,6 +12662,7 @@ mod tests {
                 None,
                 None,
             )],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -13033,6 +13088,7 @@ mod tests {
                     Some(parts(shipped_day)),
                 ),
             ],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -13193,6 +13249,7 @@ mod tests {
                 None,
                 None,
             )],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
@@ -14017,6 +14074,7 @@ mod tests {
                     None,
                 ),
             ],
+            &[],
             None,
             immediate_store_hook().as_ref(),
         )
