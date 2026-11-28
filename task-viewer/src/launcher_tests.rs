@@ -1470,6 +1470,132 @@ fn launcher_lock_waits_when_the_live_read_is_empty() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Wait on a live holder, then reach a second wait episode through
+/// `require_lock_ownership` in the same shell, so the once-flag set by the first
+/// wait must suppress the repeat.
+const WAIT_LINE_DRIVER: &str = r#"#!/bin/bash
+set -u
+set -- source-guard-probe
+# shellcheck source=/dev/null
+. "$SCRIPT_PATH"
+notify() { printf '%s\n' "$*" >>"$NOTIFY_LOG"; }
+# A live read that fails prints nothing, which must not read as "not a holder".
+ps() { return 0; }
+
+# Episode 1: a live holder released while this shell waits.
+sleep 60 &
+holder1=$!
+mkdir -p "$LOCK_DIR"
+printf '%s\n' "$holder1" >"$LOCK_DIR/pid"
+printf '%s\n' "bash $SCRIPT_PATH status" >"$LOCK_DIR/cmd"
+( sleep 0.3; rm -rf "$LOCK_DIR" ) &
+acquire_lock
+printf 'acquired\n'
+release_lock
+
+# Episode 2: a second live holder reached through require_lock_ownership in the
+# same shell, so the once-flag must suppress a second line and notification.
+sleep 60 &
+holder2=$!
+mkdir -p "$LOCK_DIR"
+printf '%s\n' "$holder2" >"$LOCK_DIR/pid"
+printf '%s\n' "bash $SCRIPT_PATH status" >"$LOCK_DIR/cmd"
+( sleep 0.3; rm -rf "$LOCK_DIR" ) &
+require_lock_ownership
+printf 'reacquired\n'
+release_lock
+
+printf 'holder1=%s\n' "$holder1"
+printf 'holder2=%s\n' "$holder2"
+kill -9 "$holder1" "$holder2" 2>/dev/null || true
+wait "$holder1" 2>/dev/null || true
+wait "$holder2" 2>/dev/null || true
+"#;
+
+/// Covers: a wait on a live holder prints one line naming the holder's PID and
+/// sends one notification, and a second wait episode in the same process prints
+/// and notifies no second time.
+#[test]
+fn launcher_announces_one_lock_wait() {
+    let dir = unique_temp_dir("launcher_wait_line");
+    let launcher = stage_root(&dir);
+    let notify_log = dir.join("notify.log");
+
+    let output = run_driver(
+        &dir,
+        WAIT_LINE_DRIVER,
+        &[
+            (
+                "SCRIPT_PATH",
+                launcher.to_str().expect("the temp path is valid UTF-8"),
+            ),
+            (
+                "NOTIFY_LOG",
+                notify_log.to_str().expect("the temp path is valid UTF-8"),
+            ),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the driver failed ({:?})\nstdout: {stdout}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        stdout.lines().any(|line| line == "acquired"),
+        "the first wait must acquire once the holder is released: {stdout}",
+    );
+    assert!(
+        stdout.lines().any(|line| line == "reacquired"),
+        "the re-entered wait must acquire once the second holder is released: {stdout}",
+    );
+
+    let holder1 = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("holder1="))
+        .expect("the driver prints the first holder's PID");
+    let holder2 = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("holder2="))
+        .expect("the driver prints the second holder's PID");
+    let wait_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("Waiting for another task-viewer command"))
+        .collect();
+    assert_eq!(
+        wait_lines.len(),
+        1,
+        "one wait line is expected across both episodes: {stdout}",
+    );
+    assert!(
+        wait_lines[0].contains(&format!("PID: {holder1}")),
+        "the wait line must name the first holder's PID: {}",
+        wait_lines[0],
+    );
+    assert!(
+        !wait_lines[0].contains(&format!("PID: {holder2}")),
+        "the second episode must not print a second wait line: {}",
+        wait_lines[0],
+    );
+
+    let notifications = fs::read_to_string(&notify_log).unwrap_or_default();
+    let count = notifications
+        .lines()
+        .filter(|line| !line.is_empty())
+        .count();
+    assert_eq!(
+        count, 1,
+        "one notification is expected across both episodes: {notifications}",
+    );
+    assert!(
+        notifications.contains(&format!("PID: {holder1}")),
+        "the notification must name the first holder's PID: {notifications}",
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Wait for a child to finish, then collect its output, failing the test if it
 /// overruns the window instead of hanging the suite.
 fn wait_for_output(mut child: Child, window: Duration) -> std::process::Output {

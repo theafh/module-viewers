@@ -87,6 +87,10 @@ chmod 600 "$PID_FILE" "$LOG_FILE" "$BUILD_LOG" "$STAMP_FILE" 2>/dev/null
 # names the holder, and the command line beside it names the launcher that took
 # it, so a holder that died is reclaimed instead of wedging the launcher forever.
 LOCK_HELD=0
+# A process that waits on a live holder announces that wait once: the flag sits
+# at file scope beside LOCK_HELD, so `require_lock_ownership` re-entering
+# `acquire_lock` after a lost lock does not print the line a second time.
+LOCK_WAIT_ANNOUNCED=0
 # The name this launcher runs under. A holder records its command line beside the
 # lock PID, and a waiter compares that line, and the live process's own line,
 # against this launcher's resolved path, so a live PID the system reused is
@@ -231,6 +235,14 @@ acquire_lock() {
             live_cmd=$(ps -ww -p "$holder" -o args= 2>/dev/null)
             if [ -z "$live_cmd" ] || names_launcher "$live_cmd"; then
                 # A real holder is building or waiting; it is never aborted.
+                # Announce the wait once per process, so a second command's
+                # multi-minute wait is not a silent hang and a later re-entry
+                # stays quiet.
+                if [ "$LOCK_WAIT_ANNOUNCED" = 0 ]; then
+                    LOCK_WAIT_ANNOUNCED=1
+                    echo "Waiting for another task-viewer command to finish (PID: $holder)…"
+                    notify "task-viewer" "Waiting for another task-viewer command (PID: $holder)"
+                fi
                 failed_passes=0
                 sleep "$LOCK_RETRY_SLEEP"
                 continue
@@ -537,10 +549,8 @@ build_binary() {
         notify "task-viewer" "Build failed: cargo not found. Run 'make build' in the project."
         return 1
     fi
-    if [ ! -x "$BINARY" ]; then
-        echo "Building task-viewer..."
-        notify "task-viewer" "Building release binary (first run)…"
-    fi
+    echo "Building task-viewer..."
+    notify "task-viewer" "Building task-viewer…"
     if ! cargo build --release --locked -p task-viewer >"$BUILD_LOG" 2>&1; then
         echo "Build failed. Check $BUILD_LOG"
         notify "task-viewer" "Build failed. See $BUILD_LOG"

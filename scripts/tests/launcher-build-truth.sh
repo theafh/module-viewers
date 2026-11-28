@@ -212,6 +212,76 @@ EOS
     fi
 }
 
+# A rebuild with the binary already present announces the build and notifies,
+# so a source change after a first run is not a silent multi-minute wait. The
+# case's own stubs record the tool and its arguments, leaving the bare-name
+# stubs make_root writes for the other cases.
+case_rebuild_announces_build() {
+    local root="$TMP/rebuild-announce" out status builds
+    make_root "$root"
+    for cmd in osascript notify-send; do
+        cat >"$root/stubs/$cmd" <<'EOS'
+#!/bin/bash
+printf '%s\n' "${0##*/} $*" >>"$NOTIFY_CALL_LOG"
+exit 1
+EOS
+        chmod +x "$root/stubs/$cmd"
+    done
+    mkdir -p "$root/home/.cargo/bin"
+    cat >"$root/home/.cargo/bin/cargo" <<'EOS'
+#!/bin/bash
+printf '%s\n' "$*" >>"$BUILD_COUNT_LOG"
+sleep 0.2
+EOS
+    chmod +x "$root/home/.cargo/bin/cargo"
+    # make_root already staged the release binary, so this is the second run.
+    out=$(HOME="$root/home" XDG_STATE_HOME="$root/home/state" \
+        NOTIFY_CALL_LOG="$root/notify.log" BUILD_COUNT_LOG="$root/build.log" \
+        TASK_VIEWER_PATH_FALLBACK="$root/empty" \
+        PATH="$root/stubs:$root/home/.cargo/bin:/usr/bin:/bin" \
+        bash -c 'source "$1"; build_binary; printf "status=%s\n" "$?"' \
+        _ "$root/scripts/task-viewer.sh" 2>&1)
+    status=$(printf '%s\n' "$out" | sed -n 's/^status=//p')
+    builds=0
+    if [ -f "$root/build.log" ]; then
+        builds=$(wc -l <"$root/build.log" | tr -d ' ')
+    fi
+    if [ "$status" = 0 ] && [ "$builds" = 1 ] &&
+        printf '%s\n' "$out" | grep -q 'Building task-viewer' &&
+        grep -q 'Building task-viewer' "$root/notify.log" 2>/dev/null; then
+        pass "a rebuild with the binary present announces and notifies the build"
+    else
+        fail "a rebuild with the binary present announces and notifies the build (status $status, builds $builds)"
+        printf '%s\n' "$out" | sed 's/^/    /'
+    fi
+}
+
+# A failing cargo build with the binary present reports the build log and starts
+# no server, so a stale binary is never served in place of the failed build.
+case_failing_build_starts_no_server() {
+    local root="$TMP/failing-build" out status state
+    make_root "$root"
+    mkdir -p "$root/home/.cargo/bin"
+    printf '#!/bin/bash\nexit 1\n' >"$root/home/.cargo/bin/cargo"
+    chmod +x "$root/home/.cargo/bin/cargo"
+    state="$(state_dir_for "$root/home" "$root/home/state")"
+    out=$(HOME="$root/home" XDG_STATE_HOME="$root/home/state" \
+        NOTIFY_CALL_LOG="$root/notify.log" \
+        TASK_VIEWER_PATH_FALLBACK="$root/empty" \
+        PATH="$root/stubs:$root/home/.cargo/bin:/usr/bin:/bin" \
+        bash "$root/scripts/task-viewer.sh" start 2>&1)
+    status=$?
+    if [ "$status" -ne 0 ] &&
+        printf '%s\n' "$out" | grep -qF "Build failed. Check $state/build.log" &&
+        ! printf '%s\n' "$out" | grep -q 'Starting task-viewer' &&
+        [ ! -e "$state/task-viewer.pid" ]; then
+        pass "a failing build reports the build log and starts no server"
+    else
+        fail "a failing build reports the build log and starts no server (status $status)"
+        printf '%s\n' "$out" | sed 's/^/    /'
+    fi
+}
+
 case_icon_cache_failure_prints_no_checkmark() {
     local root="$TMP/installer" out status
     make_root "$root"
@@ -758,8 +828,8 @@ case_state_files_resolve_under_root() {
     fi
 }
 
-# status never notifies, so neither stub may be called. A change that adds a
-# notification to the status path trips this instead of popping on the desktop.
+# An uncontended status run reaches no notification; a contended run takes the
+# wait-line notification from acquire_lock, which runs before the command case.
 case_status_raises_no_notification() {
     local root="$TMP/no-notification" out
     make_root "$root"
@@ -795,6 +865,8 @@ case_make_build_is_locked
 case_missing_cargo_fails
 case_rustup_cargo_wins
 case_toggle_builds_once
+case_rebuild_announces_build
+case_failing_build_starts_no_server
 case_icon_cache_failure_prints_no_checkmark
 case_desktop_database_failure_prints_no_checkmark
 case_missing_python3_fails_install_with_explanation
