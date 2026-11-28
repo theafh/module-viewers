@@ -2,9 +2,11 @@
 description: "Read the All-projects task rows in repository-name then path order without sorting every row on each dashboard render."
 scope: task-viewer
 created: 2026-11-26T13:14:16Z
-updated: 2026-11-26T16:18:16Z
-status: checked
+updated: 2026-11-28T18:10:54Z
+status: implemented
 reported-by: "Andreas Hoffmann"
+implemented-by: "Andreas Hoffmann"
+design-extended: true
 ---
 
 # Read All-projects rows in index order

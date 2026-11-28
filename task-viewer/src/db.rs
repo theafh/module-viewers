@@ -1110,15 +1110,29 @@ pub async fn set_scan_error(pool: &Pool<Sqlite>, repository_id: i64, message: &s
     Ok(())
 }
 
+/// The All-projects repositories read: no `ORDER BY`, so SQLite runs no sorter.
+/// `load_project_handles` orders the handles in Rust instead, because no index
+/// exists on `repositories.name`.
+const PROJECT_HANDLES_SQL: &str = "SELECT repository_id, name FROM repositories";
+
+/// One repository's task rows in `path` order. The `(repository_id, path)`
+/// unique index serves it as an index seek with no temporary sort.
+const TASKS_FOR_REPOSITORY_SQL: &str =
+    "SELECT t.repository_id, t.path, t.scope, t.kind, t.created, t.updated, t.ship_date, t.leave_date
+         FROM tasks t
+         WHERE t.repository_id = ?
+         ORDER BY t.path";
+
 pub async fn load_tasks(
     pool: &Pool<Sqlite>,
     repository_id: Option<i64>,
 ) -> Result<Vec<crate::series::TaskRecord>> {
-    // One read transaction covers both statements, so the names and the rows come
-    // from the same snapshot: a repository committed between them can no longer
-    // leave its task rows without a name handle and drop them from this render.
+    // One read transaction covers the handle read and every per-repository read,
+    // so the names and the rows come from the same snapshot: a repository
+    // committed between them can no longer leave its task rows without a name
+    // handle and drop them from this render.
     let mut tx = pool.begin().await?;
-    let projects = load_project_handles(&mut tx, repository_id).await?;
+    let (handles, projects) = load_project_handles(&mut tx, repository_id).await?;
     let rows = match repository_id {
         Some(id) => sqlx::query_as::<_, TaskRow>(
             "SELECT t.repository_id, t.path, t.scope, t.kind, t.created, t.updated, t.ship_date, t.leave_date
@@ -1130,14 +1144,17 @@ pub async fn load_tasks(
         .bind(id)
         .fetch_all(&mut *tx)
         .await?,
-        None => sqlx::query_as::<_, TaskRow>(
-            "SELECT t.repository_id, t.path, t.scope, t.kind, t.created, t.updated, t.ship_date, t.leave_date
-                 FROM tasks t
-                 INNER JOIN repositories r ON r.repository_id = t.repository_id
-                 ORDER BY r.name COLLATE NOCASE, t.path",
-        )
-        .fetch_all(&mut *tx)
-        .await?,
+        None => {
+            let mut per_repository = Vec::with_capacity(handles.len());
+            for (id, _name) in &handles {
+                let repository_rows = sqlx::query_as::<_, TaskRow>(TASKS_FOR_REPOSITORY_SQL)
+                    .bind(*id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                per_repository.push(repository_rows);
+            }
+            merge_all_projects(&handles, per_repository)
+        }
     };
     tx.commit().await?;
 
@@ -1173,15 +1190,72 @@ pub async fn load_tasks(
     Ok(tasks)
 }
 
+/// Assemble the All-projects rows from one path-ordered list per repository.
+/// The handles arrive ordered by name under SQLite's ASCII-only NOCASE folding,
+/// then by `repository_id`, so concatenating their lists keeps that name order.
+/// Within each run of consecutive handles whose names are equal under NOCASE,
+/// the lists are merged by `path`, so those repositories' rows interleave
+/// exactly as the previous `ORDER BY r.name COLLATE NOCASE, t.path` produced. A
+/// tie on `path` keeps the repository order, which the old order left
+/// unspecified.
+fn merge_all_projects(
+    handles: &[(i64, Arc<str>)],
+    mut per_repository: Vec<Vec<TaskRow>>,
+) -> Vec<TaskRow> {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < handles.len() {
+        let first = index;
+        let mut run: Vec<Vec<TaskRow>> = Vec::new();
+        while index < handles.len() && handles[index].1.eq_ignore_ascii_case(&handles[first].1) {
+            run.push(std::mem::take(&mut per_repository[index]));
+            index += 1;
+        }
+        let mut lists = run.into_iter();
+        let Some(mut merged) = lists.next() else {
+            continue;
+        };
+        for next in lists {
+            merged = merge_by_path(merged, next);
+        }
+        rows.extend(merged);
+    }
+    rows
+}
+
+/// Merge two `path`-ordered lists into one, taking the smaller `path` next so a
+/// tie keeps the left list's row first.
+fn merge_by_path(left: Vec<TaskRow>, right: Vec<TaskRow>) -> Vec<TaskRow> {
+    let mut merged = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while left.peek().is_some() || right.peek().is_some() {
+        let take_left = match (left.peek(), right.peek()) {
+            (Some(left_row), Some(right_row)) => left_row.path <= right_row.path,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => false,
+        };
+        let next = if take_left { left.next() } else { right.next() };
+        if let Some(row) = next {
+            merged.push(row);
+        }
+    }
+    merged
+}
+
 /// Load each repository's name once and share it as one `Arc<str>` across every
 /// task row of that repository, so the dashboard read allocates no copy of the
-/// name per task. The join in `load_tasks` keeps the ordering; this map supplies
-/// the handle each row carries. It reads on the caller's connection so the names
-/// and the rows come from one snapshot.
+/// name per task. Returns the handles ordered by name under SQLite's ASCII-only
+/// NOCASE folding, then by `repository_id`, beside the id-keyed map the row loop
+/// looks a handle up in. The ordering happens here in Rust because no index
+/// exists on `repositories.name`, so the repositories read carries no `ORDER BY`
+/// and runs no sorter. It reads on the caller's connection so the names and the
+/// rows come from one snapshot.
 async fn load_project_handles(
     conn: &mut SqliteConnection,
     repository_id: Option<i64>,
-) -> Result<HashMap<i64, Arc<str>>> {
+) -> Result<(Vec<(i64, Arc<str>)>, HashMap<i64, Arc<str>>)> {
     let rows = match repository_id {
         Some(id) => {
             sqlx::query_as::<_, (i64, String)>(
@@ -1192,15 +1266,21 @@ async fn load_project_handles(
             .await?
         }
         None => {
-            sqlx::query_as::<_, (i64, String)>("SELECT repository_id, name FROM repositories")
+            sqlx::query_as::<_, (i64, String)>(PROJECT_HANDLES_SQL)
                 .fetch_all(&mut *conn)
                 .await?
         }
     };
-    Ok(rows
+    let mut ordered: Vec<(i64, Arc<str>)> = rows
         .into_iter()
         .map(|(id, name)| (id, Arc::<str>::from(name)))
-        .collect())
+        .collect();
+    ordered.sort_by_cached_key(|(id, name)| (name.to_ascii_lowercase(), *id));
+    let by_id = ordered
+        .iter()
+        .map(|(id, name)| (*id, Arc::clone(name)))
+        .collect();
+    Ok((ordered, by_id))
 }
 
 /// The stored values of one row that did not parse, kept so the warning that
@@ -1429,11 +1509,12 @@ mod tests {
     #[cfg(unix)]
     use super::sidecar_path;
     use super::{
-        PathSource, SCHEMA, SCHEMA_VERSION, StoreHookFn, create_parent_dir, database_path,
-        delete_repository, init, init_at, init_with, insert_repository, is_locked,
-        list_repositories, load_history_key, load_prior_tasks, load_tasks, migrate, now_stamp,
-        replace_tasks, repository_counts, set_scan_error, test_db, test_migration,
-        test_version_read, test_worker_name, update_repository_path,
+        PROJECT_HANDLES_SQL, PathSource, SCHEMA, SCHEMA_VERSION, StoreHookFn,
+        TASKS_FOR_REPOSITORY_SQL, create_parent_dir, database_path, delete_repository, init,
+        init_at, init_with, insert_repository, is_locked, list_repositories, load_history_key,
+        load_prior_tasks, load_tasks, migrate, now_stamp, replace_tasks, repository_counts,
+        set_scan_error, test_db, test_migration, test_version_read, test_worker_name,
+        update_repository_path,
     };
     use crate::harvest::{ParsedTask, TaskKind};
     use crate::test_support::unique_temp_dir;
@@ -1853,6 +1934,16 @@ mod tests {
             .expect("index list");
         rows.iter()
             .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect()
+    }
+
+    async fn query_plan(pool: &sqlx::SqlitePool, sql: &str) -> Vec<String> {
+        let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(pool)
+            .await
+            .expect("query plan");
+        rows.iter()
+            .filter_map(|row| row.try_get::<String, _>("detail").ok())
             .collect()
     }
 
@@ -4744,6 +4835,119 @@ mod tests {
             serde_json::from_str(include_str!("../testdata/dashboard_baseline.json"))
                 .expect("dashboard baseline");
         assert_eq!(actual, baseline, "the dashboard output stays unchanged");
+
+        pool.close().await;
+        remove_scratch(&path);
+    }
+
+    /// Covers: repositories whose names are equal under NOCASE still interleave
+    /// their rows by `path`, and a third such repository joins the same run
+    /// rather than landing after a merged pair.
+    #[tokio::test(flavor = "current_thread")]
+    async fn db_interleaves_rows_of_repository_names_equal_under_nocase() {
+        let path = temp_database();
+        test_db::set(path.clone());
+        let pool = init().await.expect("init");
+        // All three names fold to `alpha` under SQLite's ASCII NOCASE, so the
+        // handles sort by repository_id and their rows must interleave by path.
+        let alpha_upper = super::insert_repository(&pool, "Alpha", "/tmp/Alpha")
+            .await
+            .expect("Alpha");
+        let alpha_lower = super::insert_repository(&pool, "alpha", "/tmp/alpha")
+            .await
+            .expect("alpha");
+        let alpha_caps = super::insert_repository(&pool, "ALPHA", "/tmp/ALPHA")
+            .await
+            .expect("ALPHA");
+
+        let row = |path: &str| {
+            parsed(
+                path,
+                "scope",
+                TaskKind::Live,
+                date(2026, 10, 20),
+                date(2026, 10, 20),
+                None,
+                None,
+                None,
+            )
+        };
+        replace_tasks(
+            &pool,
+            alpha_upper,
+            &[row("tasks/b_two.md"), row("tasks/e_five.md")],
+            None,
+            immediate_hook().as_ref(),
+        )
+        .await
+        .expect("Alpha rows");
+        replace_tasks(
+            &pool,
+            alpha_lower,
+            &[row("tasks/a_one.md"), row("tasks/d_four.md")],
+            None,
+            immediate_hook().as_ref(),
+        )
+        .await
+        .expect("alpha rows");
+        replace_tasks(
+            &pool,
+            alpha_caps,
+            &[row("tasks/c_three.md"), row("tasks/f_six.md")],
+            None,
+            immediate_hook().as_ref(),
+        )
+        .await
+        .expect("ALPHA rows");
+
+        let loaded = load_tasks(&pool, None).await.expect("load");
+        let observed: Vec<(&str, &str)> = loaded
+            .iter()
+            .map(|task| (&*task.project, task.path.as_str()))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("alpha", "tasks/a_one.md"),
+                ("Alpha", "tasks/b_two.md"),
+                ("ALPHA", "tasks/c_three.md"),
+                ("alpha", "tasks/d_four.md"),
+                ("Alpha", "tasks/e_five.md"),
+                ("ALPHA", "tasks/f_six.md"),
+            ],
+            "case-equal repository names interleave by path"
+        );
+
+        pool.close().await;
+        remove_scratch(&path);
+    }
+
+    /// Covers: the All-projects handle read carries no `ORDER BY` and each
+    /// per-repository task read is served by the `(repository_id, path)` unique
+    /// index, so neither read plans a temporary sort.
+    #[tokio::test(flavor = "current_thread")]
+    async fn db_all_projects_reads_plan_without_a_temporary_sort() {
+        let path = temp_database();
+        test_db::set(path.clone());
+        let pool = init().await.expect("init");
+
+        let handles = query_plan(&pool, PROJECT_HANDLES_SQL).await;
+        assert!(
+            !handles.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "the handle read runs no sorter: {handles:?}"
+        );
+
+        let tasks = query_plan(&pool, TASKS_FOR_REPOSITORY_SQL).await;
+        assert!(
+            !tasks.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "the per-repository task read runs no sorter: {tasks:?}"
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|detail| detail.contains("sqlite_autoindex_tasks")),
+            "the per-repository task read is served by the unique index: {tasks:?}"
+        );
 
         pool.close().await;
         remove_scratch(&path);
