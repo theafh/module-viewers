@@ -9,7 +9,8 @@
 //! `<temp home>/.cargo/bin`, which the launcher's PATH reaches first. `HOME` and
 //! `XDG_STATE_HOME` sit inside the same temp dir, so the PID, log, stamp, and
 //! lock files stay out of live directories, and the copy's `PORT` line names a
-//! free loopback port this test never shares with a running dashboard.
+//! candidate port from a bounded list; a candidate another process holds is
+//! retried on the next one, so no test reserves a port it never binds.
 //!
 //! `task-viewer` declares no library target, so this test carries its own
 //! per-test temp-dir helper on the `task-viewer_<name>_<pid>_<nanos>_<n>`
@@ -1298,10 +1299,9 @@ fn a_stub_launcher_log_retries_the_next_candidate() {
         },
     );
 
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "the helper must retry the log-only attempt exactly once",
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "the helper must retry the log-only attempt at least once",
     );
     let pid = root.read_pid().expect("the started server's PID file");
     stop_and_assert(&root, pid);
