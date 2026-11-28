@@ -812,6 +812,65 @@ fn launcher_start_refuses_an_unrelated_listener() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Hold a port the port tools cannot name, so the launcher's `port_answers`
+/// refusal is the one that has to stop the start.
+const NO_PORT_TOOL_DRIVER: &str = r#"#!/bin/bash
+set -u
+set -- source-guard-probe
+# shellcheck source=/dev/null
+. "$SCRIPT_PATH"
+notify() { :; }
+# `has_port_tool` gates only `is_listening`; the `port_pid` stub is what keeps
+# the real PID branch from firing, so the PID-less `port_answers` refusal is
+# reached.
+has_port_tool() { return 1; }
+port_pid() { :; }
+port_answers() { return 0; }
+start_binary
+echo "status=$?"
+"#;
+
+/// Covers: with no port tool able to name the holder, a port that answers
+/// refuses with the PID-less message and a non-zero exit before any start is
+/// attempted. Removing the `port_answers` refusal lets the start proceed, so
+/// the `Starting task-viewer...` assertion fails and the refusal message is
+/// absent.
+#[test]
+fn launcher_start_refuses_a_port_no_tool_can_name() {
+    let dir = unique_temp_dir("launcher_no_port_tool");
+    let launcher = stage_root(&dir);
+
+    let output = run_driver(
+        &dir,
+        NO_PORT_TOOL_DRIVER,
+        &[(
+            "SCRIPT_PATH",
+            launcher.to_str().expect("the temp path is valid UTF-8"),
+        )],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the driver failed ({:?})\nstdout: {stdout}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        stdout.lines().any(|line| line == "status=1"),
+        "the start must refuse with a non-zero exit: {stdout}",
+    );
+    assert!(
+        stdout.contains("Port 7880 is held by another process; not starting task-viewer."),
+        "the PID-less refusal must be printed: {stdout}",
+    );
+    assert!(
+        !stdout.contains("Starting task-viewer..."),
+        "the refusal must come before any start attempt: {stdout}",
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Aim a stop at a live unrelated process and record every signal the launcher
 /// sends. The real `kill` stays available for the liveness check.
 const FOREIGN_STOP_DRIVER: &str = r#"#!/bin/bash

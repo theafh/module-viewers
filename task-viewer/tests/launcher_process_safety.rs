@@ -802,6 +802,146 @@ release_lock
     );
 }
 
+/// The commands the launcher's start path calls, by name. A curated `PATH`
+/// built from these names leaves `lsof` and `ss` out, so `has_port_tool` is
+/// false and `is_listening` falls back to reading the port's answer.
+const START_PATH_COMMANDS: [&str; 18] = [
+    "bash", "basename", "cat", "chmod", "dirname", "env", "head", "kill", "mkdir", "mv", "ps",
+    "python3", "rm", "sed", "sh", "sleep", "touch", "uname",
+];
+
+/// Find `name` on the test process's `PATH`, so the staged directory holds a
+/// symlink to the real tool rather than a copy.
+#[cfg(unix)]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let search = std::env::var_os("PATH")?;
+    std::env::split_paths(&search)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Stage a `bin/` directory holding symlinks to the commands the start path
+/// calls and neither `lsof` nor `ss`, so the launcher's `has_port_tool` is
+/// false while the start itself still runs.
+#[cfg(unix)]
+fn stage_no_port_tool_path(dir: &Path) -> PathBuf {
+    let bin = dir.join("no-port-tool-bin");
+    fs::create_dir_all(&bin).expect("staged bin dir");
+    for name in START_PATH_COMMANDS {
+        if let Some(found) = find_on_path(name) {
+            symlink(found, bin.join(name)).expect("link a start-path command");
+        }
+    }
+    bin
+}
+
+/// Covers: a real foreign listener on the launcher's port makes `start` refuse
+/// with the holder's PID inside `(PID: N)`, exit non-zero, and leave the
+/// listener answering. Removing the `[ -n "$holder" ]` refusal makes the
+/// launcher print the PID-less `port_answers` message instead, so this case
+/// fails. On a machine with neither `lsof` nor `ss` the launcher cannot name a
+/// holder, so the case skips with a printed reason instead of asserting a PID
+/// the branch can never print.
+#[test]
+fn a_held_port_refuses_the_start_and_leaves_the_listener() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the held port");
+    let port = listener
+        .local_addr()
+        .expect("the held listener's address")
+        .port();
+    let root = Root::new("launcher_held_port", port);
+
+    let probe = Command::new("sh")
+        .arg("-c")
+        .arg("command -v lsof || command -v ss")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run the port-tool probe");
+    if !probe.success() {
+        eprintln!("skipping the held-port refusal: neither lsof nor ss is installed");
+        return;
+    }
+
+    let holder = std::process::id();
+    let start = wait_output(root.spawn("start"), COMMAND_WINDOW);
+    assert_eq!(
+        start.status.code(),
+        Some(1),
+        "a held port must refuse with a non-zero exit: {}\n{}",
+        stdout(&start),
+        stderr(&start),
+    );
+    let refusal = format!("Port {port} is held by another process (PID: {holder})");
+    assert!(
+        stdout(&start).contains(&refusal),
+        "the refusal must name the holder's PID: {}",
+        stdout(&start),
+    );
+    assert!(
+        answers(port),
+        "the held listener must keep answering after the refusal",
+    );
+
+    drop(listener);
+}
+
+/// Covers: with no `lsof` or `ss` on the launcher's `PATH`, a free port still
+/// starts through the real `is_listening` fallback, which reads the port's
+/// answer. The case asserts its staged environment names no port tool, so a
+/// `PATH` that still reaches one fails loudly instead of passing through the
+/// `port_pid == get_pid` branch, and the start fails when the fallback refuses
+/// a port that does not answer.
+#[cfg(unix)]
+#[test]
+fn a_free_port_starts_through_the_no_tool_fallback() {
+    let port = free_loopback_port();
+    let root = Root::new("launcher_no_port_tool", port);
+    let bin = stage_no_port_tool_path(&root.dir);
+    let fallback = root.dir.join("no-port-tool-fallback");
+    fs::create_dir_all(&fallback).expect("empty fallback dir");
+
+    let probe = root
+        .staged_env("bash")
+        .arg("-c")
+        .arg("command -v lsof || command -v ss")
+        .env("PATH", &bin)
+        .env("TASK_VIEWER_PATH_FALLBACK", &fallback)
+        .output()
+        .expect("run the port-tool probe");
+    assert!(
+        !probe.status.success(),
+        "the staged environment must name no port tool: {}",
+        stdout(&probe),
+    );
+
+    let start = wait_output(
+        root.command()
+            .arg("start")
+            .env("PATH", &bin)
+            .env("TASK_VIEWER_PATH_FALLBACK", &fallback)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the launcher copy"),
+        COMMAND_WINDOW,
+    );
+    assert!(
+        start.status.success(),
+        "start failed: {}\n{}",
+        stdout(&start),
+        stderr(&start),
+    );
+    assert!(
+        stdout(&start).contains("task-viewer started (PID: "),
+        "the start must report the server it launched: {}",
+        stdout(&start),
+    );
+    wait_for_server(port, SERVER_WINDOW);
+    let pid = root.read_pid().expect("the started server's PID file");
+    stop_and_assert(&root, pid);
+}
+
 /// Covers: an exported `TASK_VIEWER_PORT` does not change the port the
 /// launcher's server binds.
 #[test]
