@@ -16565,6 +16565,350 @@ mod tests {
         );
     }
 
+    /// Covers: a resize redraw of the weekly card returns focus to the same
+    /// week-and-series bar taken from the redrawn SVG, and to no other card's
+    /// mark. The compared node is the exact bar the redraw drew, because the
+    /// guard leaves the detached node as `document.activeElement` and a
+    /// non-null or attribute check would pass without the restore.
+    #[test]
+    fn browser_weekly_redraw_returns_focus_to_the_same_bar() {
+        let config = browser_config(false, false, None, serde_json::json!("#123456"));
+        let result = run_browser(
+            &config,
+            r#"(function () {
+  var env = globalThis.__env;
+  function marks() {
+    return env.cards["weekly"].querySelector("svg").querySelectorAll("[data-focus-key]");
+  }
+  function bar(key) {
+    var list = marks();
+    for (var index = 0; index < list.length; index += 1) {
+      if (list[index].getAttribute("data-focus-key") === key) return list[index];
+    }
+    return null;
+  }
+  function redraw() {
+    // The dashboard skips a resize that leaves the charts container's width
+    // unchanged, so change it before every dispatch to keep the redraw.
+    env.chartsSection.clientWidth = env.chartsSection.clientWidth + 1;
+    env.window.dispatchEvent(new env.Event("resize"));
+    env.timeouts[env.timeouts.length - 1].handler();
+  }
+  var before = bar("2026-01-12:created");
+  if (!before) return JSON.stringify({ drawn: false });
+  before.focus();
+  var focused = env.document.activeElement === before;
+  redraw();
+  var expected = bar("2026-01-12:created");
+  var elsewhere = env.cardNames.filter(function (name) {
+    return name !== "weekly" && env.cards[name].contains(env.document.activeElement);
+  });
+  return JSON.stringify({
+    drawn: !!expected,
+    focused: focused,
+    activeIsExpected: env.document.activeElement === expected,
+    activeIsStale: env.document.activeElement === before,
+    contained: env.cards["weekly"].contains(env.document.activeElement),
+    elsewhere: elsewhere
+  });
+})()"#,
+        );
+        assert_eq!(
+            result["drawn"],
+            serde_json::json!(true),
+            "the weekly card draws a bar keyed by its week and series: {result:?}"
+        );
+        assert_eq!(
+            result["focused"],
+            serde_json::json!(true),
+            "focusing the bar makes it the active element: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsExpected"],
+            serde_json::json!(true),
+            "the redraw returns focus to the redrawn bar for that week and series: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsStale"],
+            serde_json::json!(false),
+            "the active bar is the redrawn node, not the detached pre-redraw one: {result:?}"
+        );
+        assert_eq!(
+            result["contained"],
+            serde_json::json!(true),
+            "the restored focus stays inside the weekly card: {result:?}"
+        );
+        assert_eq!(
+            result["elsewhere"],
+            serde_json::json!([]),
+            "no other card's mark holds the restored focus: {result:?}"
+        );
+    }
+
+    /// Covers: a resize redraw of a line chart returns focus to its overlay.
+    #[test]
+    fn browser_line_redraw_returns_focus_to_the_overlay() {
+        let config = browser_config(false, false, None, serde_json::json!("#123456"));
+        let result = run_browser(
+            &config,
+            r#"(function () {
+  var env = globalThis.__env;
+  function overlay() {
+    return env.cards["cumulative"].querySelector("svg").querySelectorAll("[data-focus-key]")[0] || null;
+  }
+  function redraw() {
+    env.chartsSection.clientWidth = env.chartsSection.clientWidth + 1;
+    env.window.dispatchEvent(new env.Event("resize"));
+    env.timeouts[env.timeouts.length - 1].handler();
+  }
+  var before = overlay();
+  if (!before) return JSON.stringify({ drawn: false });
+  before.focus();
+  var focused = env.document.activeElement === before;
+  redraw();
+  var expected = overlay();
+  return JSON.stringify({
+    drawn: !!expected,
+    key: expected ? expected.getAttribute("data-focus-key") : null,
+    focused: focused,
+    activeIsExpected: env.document.activeElement === expected,
+    activeIsStale: env.document.activeElement === before
+  });
+})()"#,
+        );
+        assert_eq!(
+            result["drawn"],
+            serde_json::json!(true),
+            "the line chart draws a focusable overlay: {result:?}"
+        );
+        assert_eq!(
+            result["key"],
+            serde_json::json!("overlay"),
+            "the overlay carries its own redraw key: {result:?}"
+        );
+        assert_eq!(
+            result["focused"],
+            serde_json::json!(true),
+            "focusing the overlay makes it the active element: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsExpected"],
+            serde_json::json!(true),
+            "the redraw returns focus to the redrawn overlay: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsStale"],
+            serde_json::json!(false),
+            "the active overlay is the redrawn node: {result:?}"
+        );
+    }
+
+    /// Covers: a resize redraw leaves focus alone when no mark in the card held
+    /// it, because the weekly card's download control carries no redraw key.
+    #[test]
+    fn browser_redraw_leaves_focus_on_a_card_control_alone() {
+        let config = browser_config(false, false, None, serde_json::json!("#123456"));
+        let result = run_browser(
+            &config,
+            r#"(function () {
+  var env = globalThis.__env;
+  function redraw() {
+    env.chartsSection.clientWidth = env.chartsSection.clientWidth + 1;
+    env.window.dispatchEvent(new env.Event("resize"));
+    env.timeouts[env.timeouts.length - 1].handler();
+  }
+  var button = env.downloadButtons["weekly"];
+  button.focus();
+  var focused = env.document.activeElement === button;
+  redraw();
+  var markActive = false;
+  env.cardNames.forEach(function (name) {
+    var list = env.cards[name].querySelector("svg").querySelectorAll("[data-focus-key]");
+    for (var index = 0; index < list.length; index += 1) {
+      if (list[index] === env.document.activeElement) markActive = true;
+    }
+  });
+  return JSON.stringify({
+    focused: focused,
+    activeIsButton: env.document.activeElement === button,
+    markActive: markActive
+  });
+})()"#,
+        );
+        assert_eq!(
+            result["focused"],
+            serde_json::json!(true),
+            "focusing the download control makes it the active element: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsButton"],
+            serde_json::json!(true),
+            "a redraw with focus on a card control leaves that focus alone: {result:?}"
+        );
+        assert_eq!(
+            result["markActive"],
+            serde_json::json!(false),
+            "no redrawn mark takes the focus from the card control: {result:?}"
+        );
+    }
+
+    /// Covers: a resize redraw returns focus to the same mark on every fresh
+    /// card, the radar spokes and the staleness overlay included, and never to
+    /// the detached pre-redraw node. Each card's marks are re-read from the
+    /// redrawn SVG before the next mark, so every iteration focuses a node the
+    /// current draw holds.
+    #[test]
+    fn browser_redraw_returns_focus_to_the_same_mark_on_every_fresh_card() {
+        let config = browser_config(false, false, None, serde_json::json!("#123456"));
+        let result = run_browser(
+            &config,
+            r#"(function () {
+  var env = globalThis.__env;
+  function marks(name) {
+    return env.cards[name].querySelector("svg").querySelectorAll("[data-focus-key]");
+  }
+  function redraw() {
+    // The dashboard skips a resize that leaves the charts container's width
+    // unchanged, so change it before every dispatch to keep the redraw.
+    env.chartsSection.clientWidth = env.chartsSection.clientWidth + 1;
+    env.window.dispatchEvent(new env.Event("resize"));
+    env.timeouts[env.timeouts.length - 1].handler();
+  }
+  var results = {};
+  env.cardNames.forEach(function (name) {
+    if (name === "shipped-calendar" || name === "created-calendar") return;
+    var checked = 0;
+    var failures = [];
+    var list = marks(name);
+    for (var index = 0; index < list.length; index += 1) {
+      var before = marks(name)[index];
+      if (!before) break;
+      var key = before.getAttribute("data-focus-key");
+      before.focus();
+      redraw();
+      var after = marks(name);
+      var position = Array.prototype.indexOf.call(after, env.document.activeElement);
+      checked += 1;
+      if (position < 0) {
+        failures.push({ index: index, reason: "identity" });
+      } else if (after[position].getAttribute("data-focus-key") !== key) {
+        failures.push({ index: index, reason: "key" });
+      } else if (after[position] === before) {
+        failures.push({ index: index, reason: "stale" });
+      }
+    }
+    results[name] = { checked: checked, failures: failures };
+  });
+  return JSON.stringify(results);
+})()"#,
+        );
+        for name in [
+            "weekly",
+            "cumulative",
+            "backlog",
+            "age",
+            "cycle",
+            "staleness",
+            "radar-shipped",
+            "radar-live",
+        ] {
+            let card = &result[name];
+            assert!(
+                card["checked"].as_u64().unwrap_or(0) > 0,
+                "the {name} card draws at least one redraw-keyed mark: {card:?}"
+            );
+            assert_eq!(
+                card["failures"],
+                serde_json::json!([]),
+                "every {name} mark keeps the focus across a redraw: {card:?}"
+            );
+        }
+    }
+
+    /// Covers: the one redraw whose mark set shrinks — the weekly View picker
+    /// switching to a single series — falls through to the clamped recorded
+    /// index, because the focused series' key is no longer drawn.
+    #[test]
+    fn browser_weekly_series_change_falls_to_the_nearest_mark() {
+        let config = browser_config(false, false, None, serde_json::json!("#123456"));
+        let result = run_browser(
+            &config,
+            r#"(function () {
+  var env = globalThis.__env;
+  function marks() {
+    return env.cards["weekly"].querySelector("svg").querySelectorAll("[data-focus-key]");
+  }
+  var before = marks();
+  var target = null;
+  for (var index = 0; index < before.length; index += 1) {
+    if (before[index].getAttribute("data-focus-key") === "2026-01-12:created") {
+      target = before[index];
+    }
+  }
+  if (!target) return JSON.stringify({ drawn: false });
+  var recordedIndex = Array.prototype.indexOf.call(before, target);
+  target.focus();
+  var select = env.document.getElementById("weekly-mode");
+  select.value = "shipped";
+  select.dispatchEvent({ type: "change" });
+  var redrawn = marks();
+  var expectedIndex = Math.min(recordedIndex, redrawn.length - 1);
+  return JSON.stringify({
+    drawn: true,
+    recordedIndex: recordedIndex,
+    redrawnCount: redrawn.length,
+    expectedIndex: expectedIndex,
+    activeIsExpected: env.document.activeElement === redrawn[expectedIndex],
+    activeIsStale: env.document.activeElement === target,
+    beyondList: redrawn[recordedIndex] === undefined,
+    expectedKey: redrawn[expectedIndex]
+      ? redrawn[expectedIndex].getAttribute("data-focus-key")
+      : null
+  });
+})()"#,
+        );
+        assert_eq!(
+            result["drawn"],
+            serde_json::json!(true),
+            "the stacked view draws the last week's created bar: {result:?}"
+        );
+        assert_eq!(
+            result["recordedIndex"].as_u64(),
+            Some(4),
+            "the last drawn week's created bar sits at index 4 of the stacked list: {result:?}"
+        );
+        assert_eq!(
+            result["redrawnCount"].as_u64(),
+            Some(2),
+            "the shipped view draws one bar per week: {result:?}"
+        );
+        assert_eq!(
+            result["beyondList"],
+            serde_json::json!(true),
+            "the recorded index lies past the end of the redrawn list: {result:?}"
+        );
+        assert_eq!(
+            result["expectedIndex"].as_u64(),
+            Some(1),
+            "the clamp lands on the redrawn list's last mark: {result:?}"
+        );
+        assert_eq!(
+            result["expectedKey"],
+            serde_json::json!("2026-01-12:shipped"),
+            "the clamped mark is the shipped view's second bar: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsExpected"],
+            serde_json::json!(true),
+            "a redraw that dropped the recorded key focuses the clamped index: {result:?}"
+        );
+        assert_eq!(
+            result["activeIsStale"],
+            serde_json::json!(false),
+            "the active mark is the redrawn node, not the detached one: {result:?}"
+        );
+    }
+
     /// Covers: a window resize redraws every chart card only when the charts
     /// container's width changed, and a width bump reverted inside one debounce
     /// window draws nothing. The prelude replaces each card's `.summary`

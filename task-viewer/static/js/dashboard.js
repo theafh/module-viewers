@@ -288,6 +288,52 @@
     select(typeof initial === "number" ? initial : 0, !!moveFocus);
   }
 
+  // A redraw clears every mark and builds fresh nodes, so a card that held
+  // keyboard focus would drop it to the page. Capture the focused mark's key
+  // and its position in the drawn mark list before the clear, then restore it
+  // after the draw has wired its marks: the same key when the draw still emits
+  // it, else the mark at the clamped recorded index, so a shorter mark set
+  // lands on its last mark. A card that did not hold one of its own marks
+  // records nothing, so focus elsewhere on the page is left alone.
+  function heldMark(root, svg) {
+    var active = document.activeElement;
+    if (!active || active === svg ||
+      typeof root.contains !== "function" || !root.contains(active) ||
+      typeof active.getAttribute !== "function") {
+      return null;
+    }
+    var key = active.getAttribute("data-focus-key");
+    if (!key) {
+      return null;
+    }
+    // One list feeds both the key and the index, in the order the restore reads
+    // it: `indexOf` works on the browser's `NodeList` and on the guard's array
+    // alike.
+    var marks = svg.querySelectorAll("[data-focus-key]");
+    return { key: key, index: Array.prototype.indexOf.call(marks, active) };
+  }
+
+  // The restore reads an attribute-presence list and compares each mark's
+  // `data-focus-key` value, never an attribute-value selector such as
+  // `[data-focus-key="…"]`: the guard harness resolves only `*`, a class, and
+  // attribute presence, so a value selector would silently match nothing there.
+  function restoreMark(svg, held) {
+    if (!held) {
+      return;
+    }
+    var marks = svg.querySelectorAll("[data-focus-key]");
+    for (var index = 0; index < marks.length; index += 1) {
+      if (marks[index].getAttribute("data-focus-key") === held.key) {
+        marks[index].focus();
+        return;
+      }
+    }
+    var nearest = marks[Math.min(held.index, marks.length - 1)];
+    if (nearest) {
+      nearest.focus();
+    }
+  }
+
   function message(name, svg, text) {
     resetMarks(name);
     clear(svg);
@@ -381,6 +427,9 @@
       message("weekly", svg, "No weeks yet");
       return;
     }
+    // A redraw rebuilds every bar, so record whether the card held one of its
+    // own marks before the clear drops it.
+    var held = heldMark(root, svg);
     clear(svg);
     resetMarks("weekly");
     var zeroColor = cssVar("--chart-zero");
@@ -471,13 +520,17 @@
         // at its base so a week whose count is zero still names it on hover.
         var hitHeight = Math.max(1, height);
         var hitTop = height > 0 ? top : bottom - 0.5;
+        // The mark's redraw key joins the week's Monday to the series, so a
+        // redraw finds the same segment and a series the new view drops falls
+        // through to the clamped index.
+        var focusKey = row.week + ":" + key;
         if (key === "deferred") {
           // The deferred bar names its count but carries no drill-down link:
           // the task list filters on created and ship days, and no filter
           // reproduces a leave-day count. It stays one focusable mark.
           var defer = el(svg, "rect", {
             x: dx - hitWidth / 2, y: hitTop, width: hitWidth, height: hitHeight,
-            fill: "transparent", "data-tip": text
+            fill: "transparent", "data-tip": text, "data-focus-key": focusKey
           });
           defer.addEventListener("mousemove", function (event) { tip.show(event, text); });
           defer.addEventListener("mouseleave", tip.hide);
@@ -489,6 +542,7 @@
             from: from,
             to: to
           }), text);
+          link.setAttribute("data-focus-key", focusKey);
           el(link, "rect", {
             x: dx - hitWidth / 2, y: hitTop, width: hitWidth, height: hitHeight,
             fill: "transparent"
@@ -500,6 +554,9 @@
       });
     });
     roving(hits, tip);
+    // `roving` rewrites every mark's tabindex, so restore focus after it: the
+    // focused mark's own `focus` listener then makes it the one tab stop.
+    restoreMark(svg, held);
     monthTicks("weekly", svg, dates[0], dates[dates.length - 1], x, frame.bottom + 16, muted);
     yTicks("weekly", svg, 0, maxTotal, y, frame.left, muted);
   }
@@ -514,6 +571,9 @@
       message(name, svg, "No series yet");
       return;
     }
+    // A redraw rebuilds the overlay, so record whether the card held it before
+    // the clear drops it.
+    var held = heldMark(root, svg);
     clear(svg);
     resetMarks(name);
     var color = cssVar(colorName);
@@ -571,7 +631,7 @@
     monthTicks(name, svg, dates[0], dates[dates.length - 1], x, frame.bottom + 16, muted);
     var tip = tipFor(root.querySelector(".chart-frame"));
     var overlay = el(svg, "rect", {
-      x: frame.left, y: frame.top, width: frame.right - frame.left, height: frame.bottom - frame.top, fill: "transparent"
+      x: frame.left, y: frame.top, width: frame.right - frame.left, height: frame.bottom - frame.top, fill: "transparent", "data-focus-key": "overlay"
     });
     overlay.addEventListener("mousemove", function (event) {
       var bounds = svg.getBoundingClientRect();
@@ -610,6 +670,9 @@
       }
       showRow(next);
     });
+    // The overlay's own handlers are wired, so a held focus lands on it and its
+    // `focus` listener re-announces the first drawn day.
+    restoreMark(svg, held);
   }
 
   // The staleness card draws one line per threshold from the payload's
@@ -650,6 +713,9 @@
         return fmt(last[entry.slot]) + " " + entry.label;
       }).join(" · ") + " · live tasks by days since last edit"
     );
+    // A redraw rebuilds the overlay, so record whether the card held it before
+    // the clear drops it.
+    var held = heldMark(root, svg);
     clear(svg);
     resetMarks("staleness");
     var grid = cssVar("--chart-grid");
@@ -734,7 +800,7 @@
       }).join("");
     }
     var overlay = el(svg, "rect", {
-      x: frame.left, y: frame.top, width: frame.right - frame.left, height: frame.bottom - frame.top, fill: "transparent"
+      x: frame.left, y: frame.top, width: frame.right - frame.left, height: frame.bottom - frame.top, fill: "transparent", "data-focus-key": "overlay"
     });
     overlay.addEventListener("mousemove", function (event) {
       var bounds = svg.getBoundingClientRect();
@@ -770,6 +836,9 @@
       }
       showRow(next);
     });
+    // The overlay's own handlers are wired, so a held focus lands on it and its
+    // `focus` listener re-announces the first drawn day.
+    restoreMark(svg, held);
   }
 
   function drawCalendar(name, rows, colorName, noun, peak, kind, axis) {
@@ -967,6 +1036,9 @@
       message(name, svg, "No " + spokePlural + " yet");
       return;
     }
+    // A redraw rebuilds every spoke, so record whether the card held one of
+    // its own marks before the clear drops it.
+    var held = heldMark(root, svg);
     clear(svg);
     resetMarks(name);
     var color = cssVar(colorName);
@@ -1078,6 +1150,9 @@
         ? { kind: kind, scope: dot.label }
         : { project: String(dot.repository_id), kind: kind };
       var anchor = linkMark(svg, taskLink(filters), dot.text);
+      // The spoke's full label is its redraw key, so the same repository or
+      // scope keeps the focus across a resize.
+      anchor.setAttribute("data-focus-key", dot.label);
       var node = el(anchor, "circle", { cx: dot.vx, cy: dot.vy, r: "4", fill: color });
       mark(name, node, { fill: colorName });
       anchor.addEventListener("mousemove", function (event) { tip.show(event, dot.text); });
@@ -1096,6 +1171,10 @@
       svg.style.width = boxWidth + "px";
       svg.style.height = boxHeight + "px";
     }
+    // `roving` rewrites every spoke's tabindex, and the viewBox is final, so
+    // restore focus last: the browser then scrolls the focused spoke into view
+    // at the box the draw settled on.
+    restoreMark(svg, held);
   }
 
   // Month labels carry the year at each January, and on the first label when
