@@ -2,7 +2,7 @@
 description: "Emit one shared day axis with index-based values for the five daily chart series, instead of repeating a date string in every series row."
 scope: task-viewer
 created: 2026-11-26T13:14:16Z
-updated: 2026-11-28T19:04:30Z
+updated: 2026-11-29T00:44:27Z
 status: finished
 reported-by: "Andreas Hoffmann"
 implemented-by: "Andreas Hoffmann"
@@ -36,7 +36,7 @@ The same per-point dates live in the test surfaces: `task-viewer/testdata/browse
 6. Update the fixtures and tests: every `.date` reference in `series.rs`'s test module resolves the point's day through `days[index]`; `web.rs`'s payload helpers and inline `serde_json::json!` literals gain `days` and index tuples; `browser_guards.js`'s `defaultPayload` gains the same; regenerate `dashboard_baseline.json`. The update surface also includes the `board.staleness.first()` read in `db.rs`'s `db_charts_a_harvested_unparseable_updated_day_on_its_created_day` test, the `let day = first.date.clone();` line in `web.rs`'s test module, and the inline JS in `web.rs` that reads `payload.cumulative` rows' `date`. Keep `dashboard_draw_snapshots.json` unchanged so `browser_chart_markup_matches_the_pre_change_snapshots` stays a real geometry check.
 7. Keep `/charts.json` served through the same `chart_payload` as the page, so `web_charts_json_matches_the_dashboard_payload_for_the_project` remains a regression guard.
 8. Record the shape in `FEATURES.md`'s chart-export paragraph and `ARCHITECTURE.md`'s chart stack.
-9. Coordinate the shared surface with [chart focus across a resize](../task-viewer_chart-focus-survives-resize.md), which regenerates `dashboard_draw_snapshots.json` for its `data-focus-key` while this task keeps that snapshot unchanged and re-derives its rows against the focus task's snapshot, whichever lands second, now that [the two-year weekly bar window](task-viewer_weekly-bars-two-year-window.md) has finished, having also edited `dashboard.js` and refreshed `dashboard_draw_snapshots.json`.
+9. Coordinate the shared surface with [chart focus across a resize](task-viewer_chart-focus-survives-resize.md), which regenerates `dashboard_draw_snapshots.json` for its `data-focus-key` while this task keeps that snapshot unchanged and re-derives its rows against the focus task's snapshot, whichever lands second, now that [the two-year weekly bar window](task-viewer_weekly-bars-two-year-window.md) has finished, having also edited `dashboard.js` and refreshed `dashboard_draw_snapshots.json`.
 
 **Out of scope:** changing the CSV format, and changing the chart windows or values.
 
