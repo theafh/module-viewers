@@ -2,11 +2,11 @@
 description: "Return keyboard focus to the equivalent chart mark after a resize redraw, instead of dropping it to body on every card except the two calendars."
 scope: task-viewer
 created: 2026-11-26T11:55:11Z
-updated: 2026-11-29T00:22:58Z
+updated: 2026-11-29T00:38:03Z
 status: implemented
 reported-by: "Andreas Hoffmann"
 implemented-by: "Andreas Hoffmann"
-design-extended: true
+design-extended: false
 ---
 
 # Keep chart focus across a resize redraw
